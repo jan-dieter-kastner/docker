@@ -9,6 +9,8 @@ CONF_PORT = "port"
 CONF_API_KEY = "api_key"
 CONF_SCAN_INTERVAL = "scan_interval"
 CONF_TEMPERATURE_UNIT = "temperature_unit"
+# Printer serial number: recognises a discovered printer at a new address
+CONF_SERIAL = "serial_number"
 # Config entries are printers unless entry_type says otherwise. A BIQU
 # PopStatus light bar is its own entry, linked to a printer entry.
 CONF_ENTRY_TYPE = "entry_type"
@@ -46,3 +48,17 @@ def is_popknomi_entry(entry) -> bool:
 def is_accessory_entry(entry) -> bool:
     """True for a BIQU accessory entry (PopStatus, PopKnomi), not a printer."""
     return entry.data.get(CONF_ENTRY_TYPE) in ACCESSORY_ENTRY_TYPES
+
+
+def unique_id_prefix(entry) -> str:
+    """Prefix of every printer entity's unique ID: the config entry ID.
+
+    Entity IDs used to start with the printer's host, so a new IP address
+    (DHCP, or Reconfigure) orphaned every entity. The entry ID never changes.
+    """
+    return f"{entry.entry_id}_"
+
+
+def printer_device_identifier(entry) -> tuple[str, str]:
+    """Device registry identifier of a printer (stable across IP changes)."""
+    return (DOMAIN, entry.entry_id)

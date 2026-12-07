@@ -12,12 +12,17 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN, is_accessory_entry
+from .const import DOMAIN, is_accessory_entry, unique_id_prefix
 from .coordinator import SnapmakerDataUpdateCoordinator
 from .definitions import (
     PRINTER_BINARY_SENSORS,
     SnapmakerBinarySensorEntityDescription,
     chamber_device_binary_sensors,
+)
+from .definitions_firmware import (
+    RECOVERABLE_PRINT_SENSOR,
+    TIMELAPSE_RECORDING_SENSOR,
+    feeder_problem_sensor,
 )
 from .popstatus_entity import PopStatusEntity, get_popstatus
 from .pysnapmaker.popstatus import PopStatusClient
@@ -40,9 +45,16 @@ async def async_setup_entry(
 
     entities: list[BinarySensorEntity] = [
         SnapmakerBinarySensor(coordinator, description)
-        for description in PRINTER_BINARY_SENSORS
+        for description in [
+            *PRINTER_BINARY_SENSORS,
+            RECOVERABLE_PRINT_SENSOR,
+            TIMELAPSE_RECORDING_SENSOR,
+        ]
         if description.exists_fn(coordinator)
     ]
+    # Filament feeder faults (Snapmaker feeder modules)
+    for index in sorted(coordinator.data.feeders) if coordinator.data else []:
+        entities.append(SnapmakerBinarySensor(coordinator, feeder_problem_sensor(index)))
 
     # Add dynamic filament runout sensors for each discovered sensor
     if coordinator.client:
@@ -114,17 +126,18 @@ class SnapmakerBinarySensor(SnapmakerBaseEntity, BinarySensorEntity):
     ) -> None:
         super().__init__(coordinator)
         self.entity_description = description
-        host = coordinator.entry.data["host"]
-        self._attr_unique_id = f"{host}_{description.key}"
+        id_prefix = unique_id_prefix(coordinator.entry)
+        self._attr_unique_id = f"{id_prefix}{description.key}"
 
     @property
     def is_on(self) -> bool | None:
         if self.entity_description.value_fn is None:
             return None
         try:
-            return bool(self.entity_description.value_fn(self))
+            value = self.entity_description.value_fn(self)
         except Exception:
             return None
+        return None if value is None else bool(value)
 
     @property
     def available(self) -> bool:
@@ -158,8 +171,8 @@ class SnapmakerFilamentBinarySensor(SnapmakerBinarySensor):
         sensor_key: str,
     ) -> None:
         super().__init__(coordinator, description)
-        host = coordinator.entry.data["host"]
-        self._attr_unique_id = f"{host}_filament_{sensor_key}"
+        id_prefix = unique_id_prefix(coordinator.entry)
+        self._attr_unique_id = f"{id_prefix}filament_{sensor_key}"
         self._attr_has_entity_name = False  # Use full name set in description
 
 

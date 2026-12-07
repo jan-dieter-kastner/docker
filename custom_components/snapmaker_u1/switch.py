@@ -14,9 +14,10 @@ from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN
+from .const import DOMAIN, unique_id_prefix
 from .coordinator import SnapmakerDataUpdateCoordinator
 from .definitions import chamber_label, chamber_object_name
+from .firmware_controls import FirmwareSwitch, firmware_switch_descriptions
 from .sensor import SnapmakerBaseEntity
 
 _LOGGER = logging.getLogger(__name__)
@@ -35,6 +36,10 @@ async def async_setup_entry(
     # Only the full timelapse plugin can be switched (not the firmware stub)
     if coordinator.client and coordinator.client.has_timelapse_control:
         entities.append(TimelapseSwitch(coordinator))
+    # Snapmaker print preferences and AI defect detection
+    entities.extend(
+        FirmwareSwitch(coordinator, d) for d in firmware_switch_descriptions(coordinator)
+    )
     async_add_entities(entities)
 
 
@@ -47,8 +52,8 @@ class WorkLightSwitch(SnapmakerBaseEntity, SwitchEntity):
 
     def __init__(self, coordinator: SnapmakerDataUpdateCoordinator) -> None:
         super().__init__(coordinator)
-        host = coordinator.entry.data["host"]
-        self._attr_unique_id = f"{host}_work_light"
+        id_prefix = unique_id_prefix(coordinator.entry)
+        self._attr_unique_id = f"{id_prefix}work_light"
         self._optimistic_state: bool | None = None
 
     @property
@@ -110,8 +115,8 @@ class ChamberFilterSwitch(SnapmakerBaseEntity, SwitchEntity):
     def __init__(self, coordinator: SnapmakerDataUpdateCoordinator, pin_key: str) -> None:
         super().__init__(coordinator)
         self._pin_key = pin_key
-        host = coordinator.entry.data["host"]
-        self._attr_unique_id = f"{host}_pin_{chamber_object_name(pin_key)}"
+        id_prefix = unique_id_prefix(coordinator.entry)
+        self._attr_unique_id = f"{id_prefix}pin_{chamber_object_name(pin_key)}"
         self._attr_name = chamber_label(pin_key)
 
     @property
@@ -151,8 +156,8 @@ class TimelapseSwitch(SnapmakerBaseEntity, SwitchEntity):
 
     def __init__(self, coordinator: SnapmakerDataUpdateCoordinator) -> None:
         super().__init__(coordinator)
-        host = coordinator.entry.data["host"]
-        self._attr_unique_id = f"{host}_timelapse"
+        id_prefix = unique_id_prefix(coordinator.entry)
+        self._attr_unique_id = f"{id_prefix}timelapse"
 
     @property
     def is_on(self) -> bool | None:

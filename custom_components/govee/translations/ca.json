@@ -161,6 +161,9 @@
       }
     },
     "number": {
+      "govee_ripple_flow": {
+        "name": "Flux ondulant"
+      },
       "govee_music_sensitivity": {
         "name": "Sensibilitat del mode música"
       }
@@ -186,6 +189,22 @@
       },
       "govee_nightlight_scene_select": {
         "name": "Escena de llum nocturna"
+      },
+      "govee_dreamview_sync_mode": {
+        "name": "Mode de sincronització DreamView",
+        "state": {
+          "part_movie": "Part, pel·lícula",
+          "part_game": "Part, joc",
+          "all_movie": "Tot, pel·lícula",
+          "all_game": "Tot, joc"
+        }
+      },
+      "govee_light_mode": {
+        "name": "Mode de llum",
+        "state": {
+          "bottom": "Llum inferior",
+          "ripple": "Llum ondulant"
+        }
       },
       "kettle_brew_mode": {
         "name": "Mode de preparació",

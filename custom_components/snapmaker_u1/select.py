@@ -18,9 +18,10 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN, is_popknomi_entry, is_popstatus_entry
+from .const import DOMAIN, is_popknomi_entry, is_popstatus_entry, unique_id_prefix
 from .coordinator import SnapmakerDataUpdateCoordinator
 from .definitions import TOP_COVER_MODES
+from .firmware_controls import FirmwareSelect, firmware_select_descriptions
 from .popstatus_entity import PopStatusEntity, get_popstatus
 from .pysnapmaker.popstatus import (
     POPKNOMI_ERROR_DISPLAY,
@@ -69,6 +70,10 @@ async def async_setup_entry(
     coordinator: SnapmakerDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
 
     entities: list[SelectEntity] = [PrintFileSelect(coordinator)]
+    # Tangle and AI detection sensitivity (Snapmaker firmware)
+    entities.extend(
+        FirmwareSelect(coordinator, d) for d in firmware_select_descriptions(coordinator)
+    )
 
     # Add active tool selector only for multi-extruder setups
     extruder_count = coordinator.data.extruder_count if coordinator.data else 0
@@ -93,8 +98,8 @@ class PrintFileSelect(SnapmakerBaseEntity, SelectEntity):
 
     def __init__(self, coordinator: SnapmakerDataUpdateCoordinator) -> None:
         super().__init__(coordinator)
-        host = coordinator.entry.data["host"]
-        self._attr_unique_id = f"{host}_print_file"
+        id_prefix = unique_id_prefix(coordinator.entry)
+        self._attr_unique_id = f"{id_prefix}print_file"
 
     @property
     def options(self) -> list[str]:
@@ -152,8 +157,8 @@ class ActiveToolSelect(SnapmakerBaseEntity, SelectEntity):
         extruder_count: int,
     ) -> None:
         super().__init__(coordinator)
-        host = coordinator.entry.data["host"]
-        self._attr_unique_id = f"{host}_active_tool"
+        id_prefix = unique_id_prefix(coordinator.entry)
+        self._attr_unique_id = f"{id_prefix}active_tool"
         self._options = [f"T{i}" for i in range(extruder_count)]
         self._current_tool: str = "T0"
 
@@ -189,6 +194,12 @@ class ActiveToolSelect(SnapmakerBaseEntity, SelectEntity):
         client = self.coordinator.client
         if client is None:
             raise HomeAssistantError("Snapmaker U1 is not connected")
+        data = self.coordinator.data
+        if data and (data.is_printing or data.is_paused):
+            # T<n> is a physical tool change on the U1, even mid-print.
+            raise ServiceValidationError(
+                "Can't change tools while a print is running or paused"
+            )
         try:
             await client.set_active_tool(int(option[1:]))  # Strip the "T" prefix
         except Exception as exc:
@@ -207,8 +218,8 @@ class TopCoverModeSelect(SnapmakerBaseEntity, SelectEntity):
 
     def __init__(self, coordinator: SnapmakerDataUpdateCoordinator) -> None:
         super().__init__(coordinator)
-        host = coordinator.entry.data["host"]
-        self._attr_unique_id = f"{host}_top_cover_mode_select"
+        id_prefix = unique_id_prefix(coordinator.entry)
+        self._attr_unique_id = f"{id_prefix}top_cover_mode_select"
 
     @property
     def current_option(self) -> str | None:
@@ -309,8 +320,8 @@ class ExcludeObjectSelect(SnapmakerBaseEntity, SelectEntity):
 
     def __init__(self, coordinator: SnapmakerDataUpdateCoordinator) -> None:
         super().__init__(coordinator)
-        host = coordinator.entry.data["host"]
-        self._attr_unique_id = f"{host}_exclude_object"
+        id_prefix = unique_id_prefix(coordinator.entry)
+        self._attr_unique_id = f"{id_prefix}exclude_object"
 
     @property
     def options(self) -> list[str]:

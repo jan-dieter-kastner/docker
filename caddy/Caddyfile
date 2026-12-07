@@ -57,6 +57,11 @@ https://matrix.home.arpa:8443 {
 	reverse_proxy 10.13.37.12:80
 }
 
+https://paperless.home.arpa:8443 {
+	tls /certs/home.crt /certs/home.key
+	reverse_proxy 10.13.238.1:8010
+}
+
 https://ca.home.arpa:8443, https://dockerha.home.arpa:8443, https://home.arpa:8443 {
 	tls /certs/home.crt /certs/home.key
 	handle /home-ca.crt {
@@ -75,6 +80,7 @@ Plex             plex.home.arpa
 Snapmaker        https://snapmaker.home.arpa
 Proxmox          https://proxmox.home.arpa
 Matrix           https://matrix.home.arpa
+Paperless        https://paperless.home.arpa
 UniFi            https://unifi.home.arpa
 Certificate      http://ca.home.arpa/home-ca.crt
 " 200

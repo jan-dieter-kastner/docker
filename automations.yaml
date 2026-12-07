@@ -52,6 +52,11 @@
   - action: switch.turn_on
     target:
       entity_id: switch.tz3000_w0qqde0g_ts011f_3
+  - action: switch.turn_on
+    metadata: {}
+    target:
+      entity_id: switch.tz3000_w0qqde0g_ts011f_2
+    data: {}
   mode: single
 - id: '1730374885954'
   alias: Badlicht an
@@ -113,13 +118,21 @@
   description: Turns the Tiffany lamp off six hours after sunset.
   triggers:
   - event: sunset
-    offset: 06:00:00
+    offset:
+      hours: 8
+      minutes: 0
+      seconds: 0
     trigger: sun
   conditions: []
   actions:
   - action: switch.turn_off
     target:
       entity_id: switch.tz3000_w0qqde0g_ts011f_3
+  - action: switch.turn_off
+    metadata: {}
+    target:
+      entity_id: switch.tz3000_w0qqde0g_ts011f_2
+    data: {}
   mode: single
 - id: '1733346185394'
   alias: Tablet Strom aus
@@ -350,9 +363,10 @@
   mode: single
 - id: '1795645967935'
   alias: Büro heizen im Homeoffice
-  description: Weekdays at 08:00, if the Google working location is Home and the work
-    calendar has no Out of office, and the office is below 19°C, turn on the office
-    fan heater and the floor heating.
+  description: Weekdays at 08:00, if the Google working location for that day is Home,
+    with no Office or other location on the same day and no Out of office on the work
+    calendar, and the office is below 19°C, turn on the office fan heater and the
+    floor heating.
   triggers:
   - at: 08:00:00
     note: Once each morning. The weekday filter is a condition so Saturday and Sunday
@@ -388,15 +402,19 @@
       {% set work = agenda[''calendar.jan_dieter_kastner_ext_veolia_com''].events
       | default([]) %}
 
-      {% set ns = namespace(home=false, ooo=false) %}
+      {% set ns = namespace(home=false, other=false, ooo=false) %}
 
       {% for event in locations %}
 
-      {% set summary = (event.summary | default('''')) | lower %}
+      {% set summary = (event.summary | default('''')) | trim | lower %}
 
       {% if summary in [''home'', ''zuhause''] %}
 
       {% set ns.home = true %}
+
+      {% elif summary %}
+
+      {% set ns.other = true %}
 
       {% endif %}
 
@@ -404,7 +422,7 @@
 
       {% for event in work %}
 
-      {% set summary = (event.summary | default('''')) | lower %}
+      {% set summary = (event.summary | default('''')) | trim | lower %}
 
       {% if ''out of office'' in summary or ''abwesend'' in summary %}
 
@@ -414,13 +432,16 @@
 
       {% endfor %}
 
-      {{ ns.home and not ns.ooo }}'
+      {{ ns.home and not ns.other and not ns.ooo }}'
     then:
     - action: switch.turn_on
       target:
         entity_id:
         - switch.smart_heater_buro
         - switch.tz3000_w0qqde0g_ts011f_6
+    note: Working location is the event summary on calendar.arbeitsort. Google leaves
+      the recurring Home event in place when Office is set for that day, so any non-home
+      summary blocks the heaters.
   mode: single
 - id: '1795649011295'
   alias: Matrix nach Kalender
