@@ -1,0 +1,20 @@
+{
+  "entity": {
+    "sensor": {
+      "spool_count": { "default": "mdi:printer-3d" },
+      "to_order": { "default": "mdi:cart-outline" }
+    },
+    "select": {
+      "loaded_spool": { "default": "mdi:printer-3d-nozzle" }
+    }
+  },
+  "services": {
+    "scan_barcode": { "service": "mdi:barcode-scan" },
+    "add_spool": { "service": "mdi:plus" },
+    "set_remaining": { "service": "mdi:scale" },
+    "use_filament": { "service": "mdi:minus" },
+    "use_length": { "service": "mdi:ruler" },
+    "set_loaded_spool": { "service": "mdi:printer-3d-nozzle" },
+    "archive_spool": { "service": "mdi:archive" }
+  }
+}

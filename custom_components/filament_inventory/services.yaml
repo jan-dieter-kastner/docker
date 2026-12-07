@@ -1,0 +1,197 @@
+scan_barcode:
+  name: Look up barcode
+  description: "Identifies a product barcode or an FI: spool label. Does not add a spool."
+  fields:
+    barcode:
+      name: Barcode
+      description: "The code from the package, or a spool label starting with FI:."
+      required: true
+      selector:
+        text:
+
+add_spool:
+  name: Add spool
+  description: Adds one physical spool. The same barcode reuses the product instead of creating a second one.
+  fields:
+    brand:
+      name: Brand
+      required: true
+      selector:
+        text:
+    line:
+      name: Product line
+      selector:
+        text:
+    material:
+      name: Material
+      required: true
+      selector:
+        text:
+    color:
+      name: Color
+      required: true
+      selector:
+        text:
+    color_hex:
+      name: Color hex
+      selector:
+        text:
+    diameter:
+      name: Diameter
+      description: Millimeters. Defaults to 1.75.
+      selector:
+        number:
+          min: 0.1
+          max: 5
+          step: 0.01
+          unit_of_measurement: mm
+          mode: box
+    density:
+      name: Density
+      description: Grams per cubic centimeter. Defaults to 1.24.
+      selector:
+        number:
+          min: 0.1
+          max: 5
+          step: 0.01
+          unit_of_measurement: "g/cm³"
+          mode: box
+    nominal_weight:
+      name: Full spool weight
+      description: Grams of filament on a new spool.
+      required: true
+      selector:
+        number:
+          min: 0
+          step: 1
+          unit_of_measurement: g
+          mode: box
+    barcode:
+      name: Barcode
+      selector:
+        text:
+    remaining_weight:
+      name: Remaining weight
+      description: Grams left. Defaults to a full spool.
+      selector:
+        number:
+          min: 0
+          step: 0.1
+          unit_of_measurement: g
+          mode: box
+    location:
+      name: Location
+      selector:
+        text:
+    note:
+      name: Note
+      selector:
+        text:
+    source:
+      name: Source
+      description: catalog when the product came from the Open Filament Database. Anything else is stored as manual.
+      selector:
+        text:
+    catalog_size_id:
+      name: Catalog size
+      description: Identifier of the catalog spool size, when the product came from the catalog.
+      selector:
+        text:
+    empty_spool_weight:
+      name: Empty spool weight
+      description: Grams of the empty spool.
+      selector:
+        number:
+          min: 0
+          step: 1
+          unit_of_measurement: g
+          mode: box
+
+set_remaining:
+  name: Set remaining weight
+  description: Sets the grams left on one spool.
+  fields:
+    spool_id:
+      name: Spool
+      required: true
+      selector:
+        text:
+    remaining_weight:
+      name: Remaining weight
+      description: Grams.
+      required: true
+      selector:
+        number:
+          min: 0
+          step: 0.1
+          unit_of_measurement: g
+          mode: box
+
+use_filament:
+  name: Use filament
+  description: Subtracts grams. Uses the loaded spool when no spool is given. Call this once per print, not on every sensor update.
+  fields:
+    spool_id:
+      name: Spool
+      description: Optional. Defaults to the loaded spool.
+      selector:
+        text:
+    used_weight:
+      name: Used weight
+      description: Grams to subtract.
+      required: true
+      selector:
+        number:
+          min: 0
+          step: 0.1
+          unit_of_measurement: g
+          mode: box
+
+use_length:
+  name: Use extruded length
+  description: Converts millimeters to grams with the spool diameter and density, then subtracts them. Moonraker reports millimeters. Call once when the print finishes.
+  fields:
+    spool_id:
+      name: Spool
+      description: Optional. Defaults to the loaded spool.
+      selector:
+        text:
+    used_length:
+      name: Used length
+      description: Millimeters extruded by the print.
+      required: true
+      selector:
+        number:
+          min: 0
+          step: 1
+          unit_of_measurement: mm
+          mode: box
+
+set_loaded_spool:
+  name: Set loaded spool
+  description: Chooses which spool receives usage from the printer. Leave the spool empty to clear it.
+  fields:
+    spool_id:
+      name: Spool
+      selector:
+        text:
+
+import_photo_stock:
+  name: Import photographed Snapmaker/Sunlu set
+  description: Optional one-time import of the photographed Snapmaker and Sunlu rolls from this household. It does not identify labels. Running it again does not create duplicates.
+
+archive_spool:
+  name: Archive spool
+  description: Hides a spool from the shelf. Archived spools are not suggested for reorder.
+  fields:
+    spool_id:
+      name: Spool
+      required: true
+      selector:
+        text:
+    archived:
+      name: Archived
+      required: false
+      default: true
+      selector:
+        boolean:

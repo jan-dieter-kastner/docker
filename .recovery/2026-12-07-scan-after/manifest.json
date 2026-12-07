@@ -1,0 +1,12 @@
+{
+  "domain": "filament_inventory",
+  "name": "Filament Inventory",
+  "codeowners": ["@jan-dieter-kastner"],
+  "config_flow": true,
+  "documentation": "https://github.com/jan-dieter-kastner/ha-filament-inventory",
+  "integration_type": "service",
+  "iot_class": "cloud_polling",
+  "issue_tracker": "https://github.com/jan-dieter-kastner/ha-filament-inventory/issues",
+  "requirements": [],
+  "version": "0.1.12"
+}

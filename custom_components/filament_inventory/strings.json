@@ -1,0 +1,126 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Filament inventory",
+        "description": "Spools stay in Home Assistant. A box or spool label is read on this device and looked up in the Open Filament Database. The photo is not uploaded. Not every spool is in that catalog.",
+        "data": {
+          "low_stock_grams": "Order more when the fullest spool is below"
+        }
+      }
+    },
+    "abort": {
+      "already_configured": "Filament inventory is already set up."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Filament inventory",
+        "data": {
+          "low_stock_grams": "Order more when the fullest spool is below"
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "spool_count": { "name": "Spools" },
+      "to_order": { "name": "To order" }
+    },
+    "select": {
+      "loaded_spool": { "name": "Loaded spool" }
+    }
+  },
+  "services": {
+    "scan_barcode": {
+      "name": "Look up barcode",
+      "description": "Identifies a product barcode or an FI: spool label. Does not add a spool.",
+      "fields": {
+        "barcode": {
+          "name": "Barcode",
+          "description": "The code from the package, or a spool label starting with FI:."
+        }
+      }
+    },
+    "add_spool": {
+      "name": "Add spool",
+      "description": "Adds one physical spool. The same barcode reuses the product instead of creating a second one.",
+      "fields": {
+        "brand": { "name": "Brand" },
+        "line": { "name": "Product line" },
+        "material": { "name": "Material" },
+        "color": { "name": "Color" },
+        "color_hex": { "name": "Color hex" },
+        "diameter": { "name": "Diameter", "description": "Millimeters. Defaults to 1.75." },
+        "density": { "name": "Density", "description": "Grams per cubic centimeter. Defaults to 1.24." },
+        "nominal_weight": { "name": "Full spool weight", "description": "Grams of filament on a new spool." },
+        "barcode": { "name": "Barcode" },
+        "remaining_weight": { "name": "Remaining weight", "description": "Grams left. Defaults to a full spool." },
+        "location": { "name": "Location" },
+        "note": { "name": "Note" },
+        "source": {
+          "name": "Source",
+          "description": "catalog when the product came from the Open Filament Database. Anything else is stored as manual."
+        },
+        "catalog_size_id": {
+          "name": "Catalog size",
+          "description": "Identifier of the catalog spool size, when the product came from the catalog."
+        },
+        "empty_spool_weight": {
+          "name": "Empty spool weight",
+          "description": "Grams of the empty spool."
+        }
+      }
+    },
+    "set_remaining": {
+      "name": "Set remaining weight",
+      "description": "Sets the grams left on one spool.",
+      "fields": {
+        "spool_id": { "name": "Spool" },
+        "remaining_weight": { "name": "Remaining weight", "description": "Grams." }
+      }
+    },
+    "use_filament": {
+      "name": "Use filament",
+      "description": "Subtracts grams. Uses the loaded spool when no spool is given. Call this once per print, not on every sensor update.",
+      "fields": {
+        "spool_id": { "name": "Spool", "description": "Optional. Defaults to the loaded spool." },
+        "used_weight": { "name": "Used weight", "description": "Grams to subtract." }
+      }
+    },
+    "use_length": {
+      "name": "Use extruded length",
+      "description": "Converts millimeters to grams with the spool diameter and density, then subtracts them. Moonraker reports millimeters. Call once when the print finishes.",
+      "fields": {
+        "spool_id": { "name": "Spool", "description": "Optional. Defaults to the loaded spool." },
+        "used_length": { "name": "Used length", "description": "Millimeters extruded by the print." }
+      }
+    },
+    "set_loaded_spool": {
+      "name": "Set loaded spool",
+      "description": "Chooses which spool receives usage from the printer. Leave the spool empty to clear it.",
+      "fields": {
+        "spool_id": { "name": "Spool" }
+      }
+    },
+    "import_photo_stock": {
+      "name": "Import photographed Snapmaker/Sunlu set",
+      "description": "Optional one-time import of the photographed Snapmaker and Sunlu rolls from this household. It does not identify labels. Running it again does not create duplicates."
+    },
+    "archive_spool": {
+      "name": "Archive spool",
+      "description": "Hides a spool from the shelf. Archived spools are not suggested for reorder.",
+      "fields": {
+        "spool_id": { "name": "Spool" },
+        "archived": { "name": "Archived" }
+      }
+    }
+  },
+  "issues": {
+    "catalog_unavailable": {
+      "title": "Filament catalog could not be downloaded",
+      "description": "Barcode lookup needs the Open Filament Database. Spools already in the inventory still work. Scan again once this Home Assistant can reach the internet."
+    }
+  }
+}

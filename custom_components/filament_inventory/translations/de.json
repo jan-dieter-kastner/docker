@@ -1,0 +1,126 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Filamentbestand",
+        "description": "Die Rollen bleiben in Home Assistant. Ein Schachtel- oder Rollenetikett wird auf diesem Gerät gelesen und in der Open Filament Database gesucht. Das Foto wird nicht hochgeladen. Nicht jede Rolle steht in diesem Katalog.",
+        "data": {
+          "low_stock_grams": "Nachbestellen, wenn die vollste Rolle darunter liegt"
+        }
+      }
+    },
+    "abort": {
+      "already_configured": "Der Filamentbestand ist bereits eingerichtet."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Filamentbestand",
+        "data": {
+          "low_stock_grams": "Nachbestellen, wenn die vollste Rolle darunter liegt"
+        }
+      }
+    }
+  },
+  "entity": {
+    "sensor": {
+      "spool_count": { "name": "Rollen" },
+      "to_order": { "name": "Nachbestellen" }
+    },
+    "select": {
+      "loaded_spool": { "name": "Eingelegte Rolle" }
+    }
+  },
+  "services": {
+    "scan_barcode": {
+      "name": "Barcode nachschlagen",
+      "description": "Erkennt einen Produktcode oder ein FI:-Etikett. Legt keine Rolle an.",
+      "fields": {
+        "barcode": {
+          "name": "Barcode",
+          "description": "Der Code von der Verpackung oder ein Rollenetikett, das mit FI: beginnt."
+        }
+      }
+    },
+    "add_spool": {
+      "name": "Rolle hinzufügen",
+      "description": "Fügt eine physische Rolle hinzu. Derselbe Barcode verwendet das vorhandene Produkt erneut.",
+      "fields": {
+        "brand": { "name": "Hersteller" },
+        "line": { "name": "Produktlinie" },
+        "material": { "name": "Material" },
+        "color": { "name": "Farbe" },
+        "color_hex": { "name": "Farbwert" },
+        "diameter": { "name": "Durchmesser", "description": "Millimeter. Standard ist 1,75." },
+        "density": { "name": "Dichte", "description": "Gramm pro Kubikzentimeter. Standard ist 1,24." },
+        "nominal_weight": { "name": "Gewicht voll", "description": "Gramm Filament auf einer neuen Rolle." },
+        "barcode": { "name": "Barcode" },
+        "remaining_weight": { "name": "Restgewicht", "description": "Gramm. Standard ist eine volle Rolle." },
+        "location": { "name": "Ort" },
+        "note": { "name": "Notiz" },
+        "source": {
+          "name": "Herkunft",
+          "description": "catalog, wenn das Produkt aus der Open Filament Database stammt. Sonst wird manual gespeichert."
+        },
+        "catalog_size_id": {
+          "name": "Kataloggröße",
+          "description": "Kennung der Spulengröße im Katalog."
+        },
+        "empty_spool_weight": {
+          "name": "Leergewicht",
+          "description": "Gramm der leeren Spule."
+        }
+      }
+    },
+    "set_remaining": {
+      "name": "Restgewicht setzen",
+      "description": "Setzt die verbleibenden Gramm einer Rolle.",
+      "fields": {
+        "spool_id": { "name": "Rolle" },
+        "remaining_weight": { "name": "Restgewicht", "description": "Gramm." }
+      }
+    },
+    "use_filament": {
+      "name": "Filament verbrauchen",
+      "description": "Zieht Gramm ab. Ohne Rollenangabe wird die eingelegte Rolle verwendet. Einmal pro Druck aufrufen, nicht bei jedem Sensorwert.",
+      "fields": {
+        "spool_id": { "name": "Rolle", "description": "Optional. Standard ist die eingelegte Rolle." },
+        "used_weight": { "name": "Verbrauch", "description": "Gramm, die abgezogen werden." }
+      }
+    },
+    "use_length": {
+      "name": "Extrudierte Länge verbrauchen",
+      "description": "Rechnet Millimeter mit Durchmesser und Dichte in Gramm um und zieht sie ab. Moonraker meldet Millimeter. Einmal aufrufen, wenn der Druck fertig ist.",
+      "fields": {
+        "spool_id": { "name": "Rolle", "description": "Optional. Standard ist die eingelegte Rolle." },
+        "used_length": { "name": "Verbrauchte Länge", "description": "Millimeter, die der Druck extrudiert hat." }
+      }
+    },
+    "set_loaded_spool": {
+      "name": "Eingelegte Rolle setzen",
+      "description": "Wählt die Rolle, von der der Druckerverbrauch abgezogen wird. Leer lassen, um die Auswahl zu löschen.",
+      "fields": {
+        "spool_id": { "name": "Rolle" }
+      }
+    },
+    "import_photo_stock": {
+      "name": "Fotografiertes Snapmaker/Sunlu-Set importieren",
+      "description": "Einmaliger Import der fotografierten Snapmaker- und Sunlu-Rollen dieses Haushalts. Etiketten werden damit nicht erkannt. Ein zweites Mal legt keine Doppelten an."
+    },
+    "archive_spool": {
+      "name": "Rolle archivieren",
+      "description": "Blendet eine Rolle aus. Archivierte Rollen erscheinen nicht bei der Nachbestellung.",
+      "fields": {
+        "spool_id": { "name": "Rolle" },
+        "archived": { "name": "Archiviert" }
+      }
+    }
+  },
+  "issues": {
+    "catalog_unavailable": {
+      "title": "Der Filamentkatalog konnte nicht geladen werden",
+      "description": "Die Barcodesuche braucht die Open Filament Database. Bereits erfasste Rollen funktionieren weiter. Erneut scannen, sobald Home Assistant das Internet erreicht."
+    }
+  }
+}
