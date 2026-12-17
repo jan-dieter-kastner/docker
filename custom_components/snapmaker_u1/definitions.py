@@ -1,4 +1,5 @@
 """Declarative entity descriptions for the Snapmaker U1 integration."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -18,6 +19,7 @@ from homeassistant.const import (
     PERCENTAGE,
     EntityCategory,
     UnitOfLength,
+    UnitOfMass,
     UnitOfTemperature,
     UnitOfTime,
 )
@@ -60,27 +62,6 @@ PRINT_STATES = [
 # ---------------------------------------------------------------------------
 
 
-def _print_eta(self):
-    """Estimated finish time, to the minute.
-
-    It's recalculated on every update (several a second while printing), so
-    keep the previous value unless the estimate moved by a minute or more.
-    """
-    remaining = self.coordinator.data.time_remaining
-    if remaining is None:
-        self._eta_estimate = self._eta = None
-        return None
-    estimate = dt_util.utcnow() + timedelta(seconds=remaining)
-    previous = getattr(self, "_eta_estimate", None)
-    # Compare unrounded estimates: rounded ones flip between two minutes
-    # when the estimate sits on a minute boundary.
-    if previous is not None and abs(estimate - previous) < timedelta(minutes=1):
-        return self._eta
-    self._eta_estimate = estimate
-    self._eta = estimate.replace(second=0, microsecond=0)
-    return self._eta
-
-
 @dataclass(frozen=True, kw_only=True)
 class SnapmakerSensorEntityDescription(SensorEntityDescription):
     """Extends SensorEntityDescription with lambdas used by the entity classes."""
@@ -113,6 +94,55 @@ class SnapmakerBinarySensorEntityDescription(BinarySensorEntityDescription):
 # ---------------------------------------------------------------------------
 # Printer sensors
 # ---------------------------------------------------------------------------
+
+
+def print_eta_calc(self):
+    """Estimated finish time, to the second.
+
+    It's recalculated on every update, so keep the previous value until the
+    estimate moves by more than a step that shrinks as the print nears its end.
+    """
+    time_remaining = self.coordinator.data.time_remaining
+    if time_remaining is None:
+        # Forget it, or the next print's ETA would be held to this one
+        self._current_eta = None
+        return None
+    new_eta = dt_util.utcnow() + timedelta(seconds=time_remaining)
+    new_eta = new_eta.replace(microsecond=0)
+
+    if time_remaining > 3600:
+        adjust_at = 300
+    elif time_remaining > 600:
+        adjust_at = 60
+    else:
+        adjust_at = 30
+
+    current_eta = getattr(self, "_current_eta", None)
+    if current_eta is None or abs((new_eta - current_eta).total_seconds()) > adjust_at:
+        self._current_eta = new_eta
+        return new_eta
+    return current_eta
+
+
+def print_start_time(self):
+    """When the current print started (now minus its total duration).
+
+    Held steady: recalculating it on every update would drift by the time
+    between updates.
+    """
+    duration = self.coordinator.data.print_stats.total_duration
+    start = dt_util.utcnow() - timedelta(seconds=duration or 0)
+    current = getattr(self, "_print_start", None)
+    if current is None or abs(start - current) > timedelta(minutes=1):
+        self._print_start = start
+        return start
+    return current
+
+
+def _print_active(self) -> bool:
+    data = self.coordinator.data
+    return data.is_printing or data.is_paused
+
 
 PRINTER_SENSORS: list[SnapmakerSensorEntityDescription] = [
     SnapmakerSensorEntityDescription(
@@ -200,7 +230,7 @@ PRINTER_SENSORS: list[SnapmakerSensorEntityDescription] = [
         translation_key="print_eta",
         device_class=SensorDeviceClass.TIMESTAMP,
         icon="mdi:clock-end",
-        value_fn=lambda self: _print_eta(self),
+        value_fn=print_eta_calc,
         available_fn=lambda self: self.coordinator.data.is_printing
         and self.coordinator.data.time_remaining is not None,
     ),
@@ -215,6 +245,70 @@ PRINTER_SENSORS: list[SnapmakerSensorEntityDescription] = [
         ),
         available_fn=lambda self: self.coordinator.data.is_printing
         or self.coordinator.data.is_paused,
+    ),
+    SnapmakerSensorEntityDescription(
+        key="filament_total",
+        translation_key="filament_total",
+        native_unit_of_measurement=UnitOfLength.MILLIMETERS,
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:tape-measure",
+        value_fn=lambda self: (
+            round(self.coordinator.data.print_stats.filament_total, 1)
+            if self.coordinator.data.print_stats.filament_total is not None
+            else None
+        ),
+        available_fn=lambda self: (
+            self.coordinator.data.print_stats.filament_total is not None
+        ),
+    ),
+    SnapmakerSensorEntityDescription(
+        key="estimated_time",
+        translation_key="estimated_time",
+        device_class=SensorDeviceClass.DURATION,
+        native_unit_of_measurement=UnitOfTime.SECONDS,
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:timer-sand-complete",
+        value_fn=lambda self: (
+            int(self.coordinator.data.print_stats.estimated_time)
+            if self.coordinator.data.print_stats.estimated_time is not None
+            else None
+        ),
+        available_fn=lambda self: (
+            self.coordinator.data.print_stats.estimated_time is not None
+        ),
+    ),
+    SnapmakerSensorEntityDescription(
+        key="filament_weight",
+        translation_key="filament_weight",
+        device_class=SensorDeviceClass.WEIGHT,
+        native_unit_of_measurement=UnitOfMass.GRAMS,
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:weight-gram",
+        value_fn=lambda self: round(
+            self.coordinator.data.print_stats.filament_weight, 1
+        ),
+        available_fn=lambda self: (
+            self.coordinator.data.print_stats.filament_weight is not None
+        ),
+    ),
+    SnapmakerSensorEntityDescription(
+        key="filament_remaining",
+        translation_key="filament_remaining",
+        native_unit_of_measurement=UnitOfLength.MILLIMETERS,
+        state_class=SensorStateClass.MEASUREMENT,
+        icon="mdi:printer-3d-nozzle-outline",
+        value_fn=lambda self: self.coordinator.data.filament_remaining,
+        available_fn=lambda self: _print_active(self)
+        and self.coordinator.data.filament_remaining is not None,
+        min_update_interval=10,
+    ),
+    SnapmakerSensorEntityDescription(
+        key="print_start_time",
+        translation_key="print_start_time",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        icon="mdi:clock-start",
+        value_fn=print_start_time,
+        available_fn=_print_active,
     ),
     SnapmakerSensorEntityDescription(
         key="filename",
@@ -625,6 +719,18 @@ PRINTER_BINARY_SENSORS: list[SnapmakerBinarySensorEntityDescription] = [
         device_class=BinarySensorDeviceClass.CONNECTIVITY,
         icon="mdi:printer-3d-nozzle",
         value_fn=lambda self: self.coordinator.data.is_ready,
+    ),
+    SnapmakerBinarySensorEntityDescription(
+        key="all_homed",
+        translation_key="all_homed",
+        icon="mdi:home-import-outline",
+        value_fn=lambda self: all(
+            axis in self.coordinator.data.toolhead.homed_axes.lower() for axis in "xyz"
+        ),
+        available_fn=lambda self: self.coordinator.data.is_ready,
+        extra_attributes_fn=lambda self: {
+            "homed_axes": self.coordinator.data.toolhead.homed_axes
+        },
     ),
     SnapmakerBinarySensorEntityDescription(
         key="is_printing",

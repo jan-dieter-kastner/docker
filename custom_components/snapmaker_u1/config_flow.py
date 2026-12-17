@@ -1,7 +1,9 @@
 """Config flow for the Snapmaker U1 integration."""
+
 from __future__ import annotations
 
 import ipaddress
+from urllib.parse import urlsplit
 import logging
 from collections.abc import Mapping
 from typing import Any
@@ -24,10 +26,12 @@ from .const import (
     CONF_HOST,
     CONF_PORT,
     CONF_PRINTER_ENTRY_ID,
+    CONF_REFRESH_INTERVAL,
     CONF_SCAN_INTERVAL,
     CONF_SERIAL,
     CONF_TEMPERATURE_UNIT,
     DEFAULT_PORT,
+    DEFAULT_REFRESH_INTERVAL,
     DEFAULT_SCAN_INTERVAL,
     DEFAULT_TEMPERATURE_UNIT,
     DOMAIN,
@@ -70,6 +74,31 @@ def _accessory_unique_id(kind: str, host: str) -> str:
 # mDNS "machine_type" of a U1 (Snapmaker's Moonraker advertises
 # _snapmaker._tcp, which other Snapmaker machines may use too)
 _U1_MACHINE_TYPE = "snapmaker u1"
+
+
+def normalize_address(text: str, port: int) -> tuple[str, int]:
+    """Host and port from what was typed: a bare host, host:port or a URL.
+
+    People paste the printer's web address ("http://192.168.1.50/") or add
+    the port to the host. A port in the address wins over the port field;
+    an https:// address with the default port uses 443.
+    """
+    text = text.strip()
+    if not text:
+        return text, port
+    if "://" not in text and text.count(":") > 1 and not text.startswith("["):
+        return text, port  # a bare IPv6 address
+    parts = urlsplit(text if "://" in text else f"//{text}")
+    host = parts.hostname or text
+    try:
+        explicit_port = parts.port
+    except ValueError:
+        explicit_port = None
+    if explicit_port:
+        port = explicit_port
+    elif parts.scheme == "https" and port == DEFAULT_PORT:
+        port = 443
+    return host, port
 
 
 def _is_ip_address(host: str) -> bool:
@@ -148,7 +177,7 @@ class SnapmakerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     ) -> FlowResult:
         errors: dict[str, str] = {}
         if user_input is not None:
-            host = user_input[CONF_HOST].strip()
+            host, _port = normalize_address(user_input[CONF_HOST], DEFAULT_PORT)
             await self.async_set_unique_id(_accessory_unique_id(kind, host))
             self._abort_if_unique_id_configured()
             # Both devices use the same WebSocket and push their settings on connect.
@@ -309,8 +338,9 @@ class SnapmakerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
 
         if user_input is not None:
-            host = user_input[CONF_HOST].strip()
-            port = user_input.get(CONF_PORT, DEFAULT_PORT)
+            host, port = normalize_address(
+                user_input[CONF_HOST], user_input.get(CONF_PORT, DEFAULT_PORT)
+            )
             api_key = user_input.get(CONF_API_KEY, "").strip() or None
 
             # Test connectivity before saving
@@ -345,8 +375,9 @@ class SnapmakerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return await self.async_step_reconfigure_accessory(user_input)
 
         if user_input is not None:
-            host = user_input[CONF_HOST].strip()
-            port = user_input.get(CONF_PORT, DEFAULT_PORT)
+            host, port = normalize_address(
+                user_input[CONF_HOST], user_input.get(CONF_PORT, DEFAULT_PORT)
+            )
             api_key = user_input.get(CONF_API_KEY, "").strip() or None
 
             unique_id = _printer_unique_id(host, port)
@@ -459,7 +490,7 @@ class SnapmakerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         entry = self.hass.config_entries.async_get_entry(self.context["entry_id"])
         kind = entry.data[CONF_ENTRY_TYPE]
         if user_input is not None:
-            host = user_input[CONF_HOST].strip()
+            host, _port = normalize_address(user_input[CONF_HOST], DEFAULT_PORT)
             unique_id = _accessory_unique_id(kind, host)
             # The add step uses the address to spot duplicates, so keep the ID
             # in step with it and don't move onto another entry's address.
@@ -509,12 +540,20 @@ class SnapmakerOptionsFlow(config_entries.OptionsFlow):
         current_interval = self._entry.options.get(
             CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL
         )
+        current_refresh_interval = self._entry.options.get(
+            CONF_REFRESH_INTERVAL,
+            self._entry.data.get(CONF_REFRESH_INTERVAL, DEFAULT_REFRESH_INTERVAL),
+        )
         schema = vol.Schema(
             {
                 vol.Optional(
                     CONF_SCAN_INTERVAL,
                     default=current_interval,
                 ): vol.All(vol.Coerce(int), vol.Range(min=10, max=300)),
+                vol.Optional(
+                    CONF_REFRESH_INTERVAL,
+                    default=current_refresh_interval,
+                ): vol.All(vol.Coerce(int), vol.Range(min=0, max=300)),
                 vol.Optional(
                     CONF_TEMPERATURE_UNIT,
                     default=self._entry.options.get(

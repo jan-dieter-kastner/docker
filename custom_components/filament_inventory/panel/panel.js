@@ -1,5 +1,5 @@
 import { decodeBarcodeFromFile, decodeBarcodeFromVideo } from "./decode.js";
-import { codeKey, filamentType, productFromRow, readLabelFile, recognizeLabel, TYPE_ORDER } from "./label.js?v=0.1.14";
+import { codeKey, filamentType, productFromRow, readLabelFile, recognizeLabel, TYPE_ORDER } from "./label.js?v=0.1.16";
 import { qrcode } from "./qrcode.js";
 
 const COPY = {
@@ -52,6 +52,19 @@ const COPY = {
     archive: "Archive",
     restore: "Restore",
     add: "Add spool",
+    askColor: "Which color is this?",
+    retake: "Take another photo",
+    tools: "PrinterBitch",
+    printerModel: "Snapmaker U1",
+    emptySlot: "not loaded",
+    detach: "Detach",
+    attach: "Put on the printer",
+    editSpool: "Edit",
+    saveEdit: "Save",
+    manualLead: "Search the Open Filament Database, or type the spool yourself.",
+    fromCatalog: "From the catalog",
+    unassigned: "Not assigned",
+    variant: "Variant",
     addAnother: "Add another spool",
     existing: "Already on the shelf",
     unknown: "This barcode is not in the catalog",
@@ -142,6 +155,19 @@ const COPY = {
     archive: "Archivieren",
     restore: "Zurückholen",
     add: "Rolle anlegen",
+    askColor: "Welche Farbe?",
+    retake: "Nochmal fotografieren",
+    tools: "PrinterBitch",
+    printerModel: "Snapmaker U1",
+    emptySlot: "nicht eingelegt",
+    detach: "Herausnehmen",
+    attach: "In den Drucker",
+    editSpool: "Bearbeiten",
+    saveEdit: "Speichern",
+    manualLead: "Suche in der Open Filament Database, oder trage die Rolle selbst ein.",
+    fromCatalog: "Aus dem Katalog",
+    unassigned: "Nicht zugeordnet",
+    variant: "Variante",
     addAnother: "Weitere Rolle",
     existing: "Schon im Regal",
     unknown: "Dieser Barcode steht nicht im Katalog",
@@ -223,7 +249,8 @@ function fineKind(product) {
 function discCaptions(members) {
   return members.map((group) => {
     const brand = String((group.product && group.product.brand) || "").trim();
-    const color = String((group.product && group.product.color) || "").trim() || "—";
+    const product = group.product || {};
+    const color = String(product.variant || product.color || "").trim() || "—";
     const line = String((group.product && group.product.line) || "").trim();
     const stamp = `${color.toLowerCase()}\u0000${brand.toLowerCase()}`;
     const shared = members.filter((other) => {
@@ -236,8 +263,20 @@ function discCaptions(members) {
   });
 }
 
+function numericColor(value) {
+  return /^\d{1,3}$/.test(String(value || "").trim());
+}
+
+function identityReady(fields, materialOpen) {
+  if (materialOpen) return false;
+  if (!String(fields.material || "").trim()) return false;
+  const color = String(fields.color || "").trim();
+  if (!color || numericColor(color)) return false;
+  return true;
+}
+
 function productKey(product) {
-  const fields = ["brand", "line", "material", "color", "diameter"];
+  const fields = ["brand", "line", "material", "color", "variant", "diameter"];
   return fields.map((field) => String(product && product[field] != null ? product[field] : "").trim().toLowerCase()).join("\u0000");
 }
 
@@ -408,30 +447,42 @@ class FilamentInventoryView extends HTMLElement {
       this.openStock(stocked);
       return;
     }
-    const product = result && result.product;
+    const product = (result && result.product) || {};
     const parsed = (result && result.parsed) || {};
-    const named = !!(product && product.brand && (product.material || product.color || parsed.material));
-    if (!result || result.status !== "known" || !named) {
-      this._manual = null;
-      this._catalog = { query: "", matches: [], truncated: false, error: "", searched: false };
-      this._dialogEpoch += 1;
+    const questions = (result && result.questions) || [];
+    const text = String((result && result.text) || "").trim();
+    const brand = product.brand || parsed.brand || "";
+    const material = product.material || parsed.material || "";
+    const line = product.line || parsed.line || "";
+    const color = product.color || parsed.color || "";
+    const readable = !!(brand || material || line || color || questions.length);
+    const ask = result && (result.status === "confirm" || result.status === "known" || result.status === "add");
+    this._catalog = { query: "", matches: [], truncated: false, error: "", searched: false };
+    this._dialogEpoch += 1;
+    if (ask && readable) {
       this._dialog = {
         kind: "scan",
-        result: { status: "unread", code: "", text: "", matches: [], text_useful: false },
+        result: {
+          ...result,
+          status: "add",
+          text,
+          questions,
+          matches: [],
+          other_colors: [],
+        },
         epoch: this._dialogEpoch,
       };
       return;
     }
-    this._manual = this.manualFromParsed(parsed);
-    this._catalog = { query: "", matches: [], truncated: false, error: "", searched: false };
-    this._dialogEpoch += 1;
+    this._manual = null;
     this._dialog = {
       kind: "scan",
       result: {
-        ...result,
-        status: "add",
+        status: "unread",
+        code: (result && (result.scanned_code || result.code)) || "",
+        text,
+        parsed,
         matches: [],
-        grams: result.grams != null ? result.grams : null,
       },
       epoch: this._dialogEpoch,
     };
@@ -861,6 +912,11 @@ class FilamentInventoryView extends HTMLElement {
       this.submitTypedCode();
     });
     scanSection.append(scanRow);
+    const manualAdd = el("button", "primary manual-add", t.add);
+    manualAdd.type = "button";
+    manualAdd.addEventListener("click", () => this.openManual());
+    this._manualAdd = manualAdd;
+    scanSection.append(manualAdd);
     this._scanForm = scanRow;
 
     const searchSection = el("section", "panel-search");
@@ -929,6 +985,10 @@ class FilamentInventoryView extends HTMLElement {
     if (scanHeading) scanHeading.textContent = t.scanTitle;
     const searchHeading = this._searchInput && this._searchInput.closest("section") && this._searchInput.closest("section").querySelector("h2");
     if (searchHeading) searchHeading.textContent = t.searchTitle;
+    if (this._manualAdd) {
+      this._manualAdd.textContent = t.add;
+      this._manualAdd.disabled = !!this._busy;
+    }
     this.syncVideo();
     this._errorSlot.replaceChildren();
     if (this._error) this._errorSlot.append(el("p", "error", this._error));
@@ -1017,6 +1077,7 @@ class FilamentInventoryView extends HTMLElement {
         product.line,
         product.material,
         product.color,
+        product.variant,
         product.color_hex,
         product.diameter,
         product.nominal_weight,
@@ -1034,6 +1095,7 @@ class FilamentInventoryView extends HTMLElement {
       this._showArchived ? 1 : 0,
       this._shelfQuery || "",
       photo,
+      ((state && state.tools) || []).map((slot) => `${slot.tool}:${slot.spool_id || ""}`).join(","),
       rows.join("\n"),
     ].join("\u0000");
   }
@@ -1173,6 +1235,7 @@ class FilamentInventoryView extends HTMLElement {
     const stats = el("div", "stats");
     stats.append(spoolStat, gramStat, orderStat);
     body.append(stats);
+    body.append(this.printerSlots(t));
 
     const pool = this.archiveSpools();
     if (pool.length) body.append(this.filterBar(t, pool));
@@ -1212,6 +1275,8 @@ class FilamentInventoryView extends HTMLElement {
     nodes.spools.textContent = String(totals.spools);
     nodes.grams.textContent = `${Math.round(totals.remaining_grams)} g`;
     nodes.order.textContent = String((state.to_order || []).length);
+    const printer = nodes.root && nodes.root.querySelector(".printer");
+    if (printer) printer.replaceWith(this.printerSlots(t));
     const groups = new Map(rollGroups(this.visibleSpools()).map((group) => [group.key, group]));
     for (const [key, node] of nodes.rolls) {
       const group = groups.get(key);
@@ -1316,6 +1381,14 @@ class FilamentInventoryView extends HTMLElement {
         this._dialog = { kind: "weight", spool, returnTo: { kind: "rolls", productKey: key } };
         this.render();
       }));
+      actions.append(button(t.editSpool, () => {
+        this._dialog = { kind: "edit", spool };
+        this.render();
+      }));
+      actions.append(button(t.attach, () => {
+        this._dialog = { kind: "attach", spool };
+        this.render();
+      }));
       actions.append(button(t.load, () => this.mutate("filament_inventory/loaded", { spool_id: spool.id })));
       actions.append(button(t.label, () => {
         this._dialog = { kind: "label", spool, returnTo: { kind: "rolls", productKey: key } };
@@ -1336,6 +1409,11 @@ class FilamentInventoryView extends HTMLElement {
     if (state.loaded_spool_id === spool.id) {
       grams.append(document.createTextNode(" "));
       grams.append(el("em", "badge", t.loaded));
+    }
+    const slot = ((state.tools) || []).find((item) => item && item.spool_id === spool.id);
+    if (slot) {
+      grams.append(document.createTextNode(" "));
+      grams.append(el("em", "badge", slot.tool));
     }
   }
 
@@ -1380,6 +1458,9 @@ class FilamentInventoryView extends HTMLElement {
     if (dialog.kind === "label") return `label:${dialog.spool && dialog.spool.id}`;
     if (dialog.kind === "weight") return `weight:${dialog.spool && dialog.spool.id}`;
     if (dialog.kind === "rolls") return `rolls:${dialog.productKey}`;
+    if (dialog.kind === "edit") return `edit:${dialog.spool && dialog.spool.id}`;
+    if (dialog.kind === "attach") return `attach:${dialog.spool && dialog.spool.id}`;
+    if (dialog.kind === "manual") return `manual:${dialog.epoch || 0}`;
     if (dialog.kind === "scan") {
       const result = dialog.result || {};
       const code = result.code || (result.product && (result.product.barcode || result.product.id)) || "";
@@ -1424,6 +1505,10 @@ class FilamentInventoryView extends HTMLElement {
   patchDialog(t) {
     if (this._dialog && this._dialog.kind === "rolls") {
       this.patchRollSheet(t);
+      return;
+    }
+    if (this._dialog && this._dialog.kind === "manual") {
+      this.paintCatalogHits(t, (product) => this.applyCatalogMatch(product));
       return;
     }
     const nodes = this._dialogNodes;
@@ -1507,7 +1592,7 @@ class FilamentInventoryView extends HTMLElement {
       box.append(holder);
     } else if (dialog.kind === "weight") {
       const product = (dialog.spool && dialog.spool.product) || {};
-      const heading = [product.brand, product.color || product.material].filter(Boolean).join(" ");
+      const heading = [product.brand, product.line, product.variant || product.color || product.material].filter(Boolean).join(" ");
       box.append(el("h2", "", heading || t.onShelf));
       const kind = [product.material, product.line].filter((part, index, all) => part && all.indexOf(part) === index).join(" · ");
       box.append(el("p", "sub", kind ? `${kind} · ${t.onShelf}` : t.onShelf));
@@ -1545,11 +1630,17 @@ class FilamentInventoryView extends HTMLElement {
         queueMicrotask(() => this.render());
       } else if (result.status === "missing_spool") {
         box.append(el("h2", "", t.missing));
-      } else if (result.status === "add" && result.product && result.product.brand) {
+      } else if (result.status === "add" && (result.product || (result.questions || []).length)) {
         box.append(this.addScreen(t, result));
       } else {
-        box.append(el("h2", "", t.unread), el("p", "sub", t.unreadHint));
+        box.append(this.unreadScreen(t, result));
       }
+    } else if (dialog.kind === "edit") {
+      box.append(this.editScreen(t, dialog.spool));
+    } else if (dialog.kind === "attach") {
+      box.append(this.attachScreen(t, dialog.spool));
+    } else if (dialog.kind === "manual") {
+      box.append(this.manualScreen(t));
     }
     if (!box.childElementCount) return overlay;
     box.append(textButton(t.close, () => this.closeDialog()));
@@ -1576,53 +1667,250 @@ class FilamentInventoryView extends HTMLElement {
     return wrap;
   }
 
+  printerSlots(t) {
+    const state = this._state || {};
+    const byTool = new Map(((state.tools) || []).map((slot) => [slot.tool, slot]));
+    const section = el("section", "printer");
+    section.append(el("h2", "", t.tools));
+    section.append(el("p", "sub", t.printerModel));
+    const grid = el("div", "slots");
+    for (const tool of ["T0", "T1", "T2", "T3"]) {
+      const slot = byTool.get(tool) || { tool, spool: null };
+      const card = el("article", "slot");
+      card.append(el("strong", "slot-name", tool));
+      const spool = slot.spool;
+      if (!spool) {
+        card.append(el("p", "empty-slot", t.emptySlot));
+      } else {
+        const product = spool.product || {};
+        const title = [product.brand, product.line || product.material].filter(Boolean).join(" ");
+        card.append(el("p", "slot-title", title));
+        card.append(el("p", "meta", [product.material, product.color].filter(Boolean).join(" · ")));
+        card.append(el("p", "grams", `${Math.round(Number(spool.remaining_weight) || 0)} g`));
+        const detach = button(t.detach, () => this.mutate("filament_inventory/assign_tool", {
+          tool,
+          spool_id: "",
+        }));
+        detach.classList.add("detach");
+        card.append(detach);
+      }
+      grid.append(card);
+    }
+    section.append(grid);
+    return section;
+  }
+
+  openManual() {
+    this._manual = {
+      brand: "",
+      line: "",
+      material: "",
+      color: "",
+      hex: "#9E9E9E",
+      weight: "1000",
+      left: "1000",
+      barcode: "",
+      source: "manual",
+      density: null,
+      diameter: 1.75,
+      variant: "",
+    };
+    this._catalog = { query: "", matches: [], truncated: false, error: "", searched: false };
+    this._dialogEpoch = (this._dialogEpoch || 0) + 1;
+    this._dialog = { kind: "manual", epoch: this._dialogEpoch };
+    this.render();
+  }
+
+  applyCatalogMatch(product) {
+    const draft = this.ensureManual();
+    draft.brand = product.brand || "";
+    draft.line = product.line || "";
+    draft.material = product.material || "";
+    draft.color = product.color || "";
+    draft.hex = product.color_hex || "#9E9E9E";
+    draft.barcode = product.barcode || "";
+    draft.density = product.density;
+    draft.diameter = product.diameter || 1.75;
+    draft.nominal = product.nominal_weight || 1000;
+    draft.variant = product.variant || "";
+    draft.source = "catalog";
+    if (draft.left == null || draft.left === "") draft.left = "1000";
+    this._dialogEpoch = (this._dialogEpoch || 0) + 1;
+    this._dialog = { kind: "manual", epoch: this._dialogEpoch };
+    this.render();
+  }
+
+  paintCatalogHits(t, onPick) {
+    const nodes = this._dialogNodes;
+    if (!nodes) return;
+    const matches = this._catalog.matches || [];
+    const signature = [
+      this._catalogBusy ? "1" : "0",
+      this._catalog.query || "",
+      this._catalog.error || "",
+      this._catalog.searched ? "1" : "0",
+      this._catalog.truncated ? "1" : "0",
+      t.catalogSearch,
+      matches.map((product) => [product.brand, product.line, product.material, product.color, product.barcode].join("|")).join("\n"),
+    ].join("\u0000");
+    if (signature === this._catalogPaint) return;
+    this._catalogPaint = signature;
+    if (nodes.searchButton) nodes.searchButton.textContent = this._catalogBusy ? "…" : t.catalogSearch;
+    if (nodes.status) {
+      nodes.status.replaceChildren();
+      if (this._catalog.error) nodes.status.append(el("p", "error", this._catalog.error));
+      else if (this._catalog.error === "" && this._catalog.searched && !this._catalogBusy && !matches.length) {
+        nodes.status.append(el("p", "sub", t.catalogEmpty));
+      }
+      if (this._catalog.truncated) nodes.status.append(el("p", "sub", t.catalogMore));
+    }
+    if (!nodes.hits) return;
+    nodes.hits.className = matches.length ? "hits" : "";
+    nodes.hits.replaceChildren();
+    for (const product of matches) {
+      const hit = el("button", "hit");
+      hit.type = "button";
+      const text = el("span");
+      text.append(el("strong", "", [product.brand, product.color || product.line].filter(Boolean).join(" ")));
+      text.append(el("span", "meta", [product.material, product.line, product.barcode].filter(Boolean).join(" · ")));
+      hit.append(swatch(product.color_hex), text);
+      hit.addEventListener("click", () => onPick(product));
+      nodes.hits.append(hit);
+    }
+  }
+
+  unreadScreen(t, result) {
+    const wrap = el("div");
+    wrap.append(el("h2", "", t.unread), el("p", "sub", t.unreadHint));
+    const text = String((result && result.text) || "").trim();
+    if (text) {
+      const quote = el("p", "read");
+      quote.textContent = text;
+      wrap.append(quote);
+    }
+    const form = document.createElement("form");
+    const code = textField(t.code, (result && result.code) || "");
+    const lookup = submit(t.lookup);
+    form.append(code.label, lookup);
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      this.scan(code.input.value, text);
+    });
+    wrap.append(form);
+    const retake = button(t.retake, () => {
+      if (this._file) this._file.click();
+    });
+    wrap.append(retake);
+    return wrap;
+  }
+
   addScreen(t, result) {
     const product = result.product || {};
     const parsed = result.parsed || {};
+    const questions = result.questions || [];
+    const materialQuestion = questions.find((item) => item && item.field === "material");
+    const lineQuestion = questions.find((item) => item && item.field === "line");
     const wrap = el("div");
-    wrap.append(el("h2", "", t.newSpool));
-    const title = el("div", "spool-top");
-    title.append(swatch(product.color_hex, true));
-    const names = el("div");
-    names.append(el("strong", "", `${product.brand} ${product.line || product.material || ""}`.trim()));
-    names.append(el("span", "meta", [product.material, product.color].filter(Boolean).join(" · ")));
-    title.append(names);
-    wrap.append(title, el("p", "sub", t.addLead));
-    if (result.corrected_from && result.code) {
-      wrap.append(el("p", "sub", t.corrected.replace("{from}", result.corrected_from).replace("{code}", result.code)));
-    }
+    const heading = el("h2", "");
+    wrap.append(heading);
+    let materialOpen = !!materialQuestion;
+    let colorHex = product.color_hex || "#9E9E9E";
+    let density = product.density;
+    let variant = product.variant || result.variant || parsed.variant || "";
     const scanned = identifierCode(result.scanned_code || result.code);
     const barcode = scanned || product.barcode || "";
     const form = document.createElement("form");
-    const color = textField(t.color, product.color || parsed.color || "", true);
+    const brand = textField(t.brand, product.brand || parsed.brand || "");
+    const material = document.createElement("select");
+    const blank = document.createElement("option");
+    blank.value = "";
+    blank.textContent = "—";
+    material.append(blank);
+    for (const name of MATERIALS) {
+      const option = document.createElement("option");
+      option.value = name;
+      option.textContent = name;
+      material.append(option);
+    }
+    const initialMaterial = materialQuestion ? "" : (product.material || parsed.material || "");
+    material.value = MATERIALS.includes(initialMaterial) ? initialMaterial : "";
+    const materialField = el("label", "field");
+    materialField.append(el("span", "", t.material), material);
+    const line = textField(t.line, product.line || parsed.line || "");
+    const color = textField(t.color, product.color || parsed.color || "");
     const suggested = result.grams != null ? result.grams : product.nominal_weight || 1000;
-    const left = numberField(t.left, suggested);
+    const left = numberField(t.left, suggested || 1000);
     const location = textField(t.location, "");
-    if (product.color) color.input.readOnly = true;
     const add = submit(t.add);
     add.classList.add("add-spool");
-    form.append(left.label, add, color.label, location.label);
+    const fields = () => ({
+      material: material.value,
+      color: color.input.value,
+    });
+    const paint = () => {
+      if (material.value) materialOpen = false;
+      const title = [brand.input.value, line.input.value, color.input.value].map((part) => String(part || "").trim()).filter(Boolean);
+      if (variant && !title.includes(variant)) title.push(variant);
+      heading.textContent = title.join(" ") || t.newSpool;
+      add.disabled = !identityReady(fields(), materialOpen);
+    };
+    if (materialQuestion) {
+      const ask = el("div");
+      ask.append(el("p", "", materialQuestion.prompt || "PLA+ oder PC?"));
+      if (materialQuestion.quote) ask.append(el("p", "read", materialQuestion.quote));
+      const choices = el("div", "choice");
+      for (const option of materialQuestion.options || []) {
+        const choice = button(option.label || option.value, () => {
+          material.value = option.value;
+          materialOpen = false;
+          for (const node of choices.querySelectorAll("button")) node.setAttribute("aria-pressed", "false");
+          choice.setAttribute("aria-pressed", "true");
+          paint();
+        });
+        choice.setAttribute("aria-pressed", "false");
+        choices.append(choice);
+      }
+      ask.append(choices);
+      form.append(ask);
+    }
+    form.append(brand.label, materialField, line.label, color.label);
+    if (!String(color.input.value || "").trim() || numericColor(color.input.value)) {
+      form.append(el("p", "sub", t.askColor));
+    }
+    if (variant) form.append(el("p", "sub", `${t.variant}: ${variant}`));
+    if (lineQuestion) {
+      const offer = button(lineQuestion.prompt, () => {
+        if (lineQuestion.line) line.input.value = lineQuestion.line;
+        if (lineQuestion.color) color.input.value = lineQuestion.color;
+        if (lineQuestion.material && MATERIALS.includes(lineQuestion.material)) material.value = lineQuestion.material;
+        if (lineQuestion.color_hex) colorHex = lineQuestion.color_hex;
+        if (lineQuestion.density != null && lineQuestion.density !== "") density = lineQuestion.density;
+        if (lineQuestion.variant) variant = lineQuestion.variant;
+        materialOpen = false;
+        paint();
+      });
+      form.append(offer);
+    }
+    form.append(left.label, location.label, add);
     wrap.append(form);
     if (barcode) wrap.append(scannedCodeLine(t, barcode));
-    const brand = String(product.brand || parsed.brand || "").trim().toLowerCase();
-    const material = String(product.material || parsed.material || "").trim().toLowerCase();
-    const others = (result.other_colors || []).filter((item) => {
-      if (!item || String(item.brand || "").trim().toLowerCase() !== brand) return false;
-      if (material && String(item.material || "").trim().toLowerCase() !== material) return false;
-      if (product.color && String(item.color || "").trim().toLowerCase() === String(product.color).trim().toLowerCase()) return false;
-      return true;
-    });
-    const listed = this.otherColorList(t, others);
-    if (listed) wrap.append(listed);
+    for (const input of [brand.input, line.input, color.input, material]) {
+      input.addEventListener("input", paint);
+      input.addEventListener("change", paint);
+    }
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
+      if (!identityReady(fields(), materialOpen)) return;
       const chosen = {
-        ...product,
-        brand: product.brand,
-        line: product.line || product.material || "",
-        material: product.material,
+        brand: brand.input.value.trim(),
+        line: line.input.value.trim(),
+        material: material.value,
         color: color.input.value.trim(),
+        variant,
         barcode,
+        color_hex: colorHex,
+        density,
+        diameter: product.diameter || 1.75,
         nominal_weight: product.nominal_weight || 1000,
         source: product.source === "catalog" ? "catalog" : "manual",
       };
@@ -1640,6 +1928,7 @@ class FilamentInventoryView extends HTMLElement {
         },
       });
     });
+    paint();
     return wrap;
   }
 
@@ -1725,6 +2014,144 @@ class FilamentInventoryView extends HTMLElement {
       const digits = Number(result.near_distance) || 0;
       wrap.append(el("p", "sub", t.nearMiss.replace("{code}", result.near_code).replace("{n}", String(digits))));
     }
+    return wrap;
+  }
+
+  editScreen(t, spool) {
+    const product = (spool && spool.product) || {};
+    const wrap = el("div");
+    wrap.append(el("h2", "", t.editSpool));
+    const form = document.createElement("form");
+    const brand = textField(t.brand, product.brand || "");
+    const material = materialField(t.material, product.material || "");
+    const line = textField(t.line, product.line || "");
+    const color = textField(t.color, product.color || "");
+    const left = numberField(t.left, spool.remaining_weight);
+    const save = submit(t.saveEdit);
+    save.classList.add("add-spool");
+    const paint = () => {
+      save.disabled = !identityReady({ material: material.input.value, color: color.input.value }, false);
+    };
+    for (const input of [brand.input, line.input, color.input, material.input]) {
+      input.addEventListener("input", paint);
+      input.addEventListener("change", paint);
+    }
+    form.append(brand.label, material.label, line.label, color.label, left.label, save);
+    wrap.append(form);
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (!identityReady({ material: material.input.value, color: color.input.value }, false)) return;
+      await this.mutate("filament_inventory/edit", {
+        spool_id: spool.id,
+        spool: {
+          brand: brand.input.value.trim(),
+          line: line.input.value.trim(),
+          material: material.input.value,
+          color: color.input.value.trim(),
+          remaining_weight: Number(left.input.value),
+        },
+      });
+    });
+    paint();
+    return wrap;
+  }
+
+  attachScreen(t, spool) {
+    const product = (spool && spool.product) || {};
+    const wrap = el("div");
+    wrap.append(el("h2", "", t.attach));
+    wrap.append(el("p", "sub", [product.brand, product.line || product.material, product.color].filter(Boolean).join(" · ")));
+    const tools = (this._state && this._state.tools) || [];
+    const current = tools.find((slot) => slot && slot.spool_id === spool.id);
+    const choices = el("div", "choice");
+    for (const tool of ["T0", "T1", "T2", "T3"]) {
+      const choice = button(tool, () => this.mutate("filament_inventory/assign_tool", {
+        tool,
+        spool_id: spool.id,
+      }));
+      if (current && current.tool === tool) choice.setAttribute("aria-pressed", "true");
+      choices.append(choice);
+    }
+    wrap.append(choices);
+    return wrap;
+  }
+
+  manualScreen(t) {
+    const draft = this.ensureManual();
+    const wrap = el("div");
+    wrap.append(el("h2", "", t.add));
+    wrap.append(el("p", "sub", t.manualLead));
+    const search = document.createElement("form");
+    search.className = "scan";
+    const query = textField(t.catalogSearchHint, (this._catalog && this._catalog.query) || "");
+    const go = el("button", "lookup-go", this._catalogBusy ? "…" : t.catalogSearch);
+    go.type = "submit";
+    search.append(query.label, go);
+    search.addEventListener("submit", (event) => {
+      event.preventDefault();
+      this.searchCatalog(query.input.value);
+    });
+    const status = el("div");
+    const hits = el("div");
+    wrap.append(search, status, hits);
+    this._dialogNodes = { searchButton: go, status, hits, code: "" };
+    const form = document.createElement("form");
+    const brand = textField(t.brand, draft.brand || "");
+    const material = materialField(t.material, draft.material || "");
+    const line = textField(t.line, draft.line || "");
+    const color = textField(t.color, draft.color || "");
+    const left = numberField(t.left, draft.left || 1000);
+    const add = submit(t.add);
+    add.classList.add("add-spool");
+    const remember = (input, key) => {
+      const store = () => {
+        this.ensureManual()[key] = input.value;
+      };
+      input.addEventListener("input", store);
+      input.addEventListener("change", store);
+    };
+    remember(brand.input, "brand");
+    remember(line.input, "line");
+    remember(color.input, "color");
+    remember(left.input, "left");
+    material.input.addEventListener("change", () => {
+      this.ensureManual().material = material.input.value;
+    });
+    const paint = () => {
+      add.disabled = !identityReady({ material: material.input.value, color: color.input.value }, false);
+    };
+    for (const input of [brand.input, line.input, color.input, material.input]) {
+      input.addEventListener("input", paint);
+      input.addEventListener("change", paint);
+    }
+    if (draft.source === "catalog") {
+      form.append(el("p", "sub", [t.fromCatalog, draft.brand, draft.color, draft.barcode].filter(Boolean).join(" · ")));
+    }
+    form.append(brand.label, material.label, line.label, color.label, left.label, add);
+    wrap.append(form);
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (!identityReady({ material: material.input.value, color: color.input.value }, false)) return;
+      const source = draft.source === "catalog" ? "catalog" : "manual";
+      await this.mutate("filament_inventory/add", {
+        spool: {
+          brand: brand.input.value.trim(),
+          line: line.input.value.trim(),
+          material: material.input.value,
+          color: color.input.value.trim(),
+          variant: draft.variant || "",
+          barcode: source === "catalog" ? (draft.barcode || "") : "",
+          color_hex: draft.hex || "#9E9E9E",
+          density: draft.density,
+          diameter: draft.diameter || 1.75,
+          nominal_weight: Number(draft.nominal) || 1000,
+          remaining_weight: Number(left.input.value),
+          source,
+        },
+      });
+      this._manual = null;
+    });
+    paint();
     return wrap;
   }
 
@@ -1851,6 +2278,27 @@ function textField(label, value, required = false) {
   const wrap = el("label", "field");
   wrap.append(el("span", "", label), input);
   return { label: wrap, input };
+}
+
+function materialField(label, selected) {
+  const material = document.createElement("select");
+  const blank = document.createElement("option");
+  blank.value = "";
+  blank.textContent = "—";
+  material.append(blank);
+  const names = MATERIALS.slice();
+  const current = String(selected || "").trim();
+  if (current && !names.includes(current)) names.push(current);
+  for (const name of names) {
+    const option = document.createElement("option");
+    option.value = name;
+    option.textContent = name;
+    material.append(option);
+  }
+  material.value = names.includes(current) ? current : "";
+  const wrap = el("label", "field");
+  wrap.append(el("span", "", label), material);
+  return { label: wrap, input: material };
 }
 
 function numberField(label, value) {
@@ -2045,6 +2493,22 @@ button.roll:focus-visible { outline: 2px solid var(--primary-color); outline-off
 video { width: 100%; max-height: 280px; border-radius: 16px; background: #000; margin-bottom: 12px; object-fit: contain; }
 .overlay { position: fixed; inset: 0; background: color-mix(in srgb, #000 45%, transparent); display: grid; place-items: center; padding: 16px; z-index: 8; }
 .dialog { width: min(460px, 100%); max-height: calc(100vh - 32px); max-height: calc(100dvh - 32px); overflow: auto; background: var(--card-background-color); color: var(--primary-text-color); border-radius: 20px; padding: 18px; }
+button:disabled, button.primary:disabled, button.add-spool:disabled { opacity: 0.38; cursor: default; pointer-events: none; }
+.choice { display: flex; gap: 8px; flex-wrap: wrap; margin: 8px 0; }
+.choice button[aria-pressed="true"] { outline: 2px solid var(--primary-color); }
+.manual-add { width: 100%; margin-top: 10px; min-height: 48px; }
+.printer { margin: 0 0 16px; }
+.printer h2, .printer .sub { margin: 0; }
+.slots { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 8px; }
+.slot { display: grid; gap: 2px; align-content: start; min-width: 0; padding: 10px; border-radius: 14px; border: 1px solid var(--divider-color); }
+.slot-name { font-size: 0.85rem; letter-spacing: 0.04em; }
+.slot-title, .empty-slot, .slot .grams, .slot .meta { margin: 0; overflow-wrap: anywhere; }
+.empty-slot, .slot .meta { color: var(--secondary-text-color); }
+.slot .detach { justify-self: stretch; margin-top: 6px; }
+@media (max-width: 420px) {
+  .slots { grid-template-columns: 1fr; }
+}
+.dialog form { display: grid; }
 .dialog .primary, .dialog .add-spool { width: 100%; min-height: 48px; font-size: 17px; }
 .dialog input, .dialog select { font-size: 16px; }
 .code { word-break: break-all; margin: 8px 0; }

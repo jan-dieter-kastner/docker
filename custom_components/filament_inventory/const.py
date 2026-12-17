@@ -4,7 +4,7 @@ from __future__ import annotations
 
 DOMAIN = "filament_inventory"
 NAME = "Filament Inventory"
-VERSION = "0.1.14"
+VERSION = "0.1.16"
 PANEL_URL = "filament-inventory"
 STATIC_URL = "/filament_inventory_static"
 

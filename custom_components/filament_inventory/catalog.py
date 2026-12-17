@@ -434,7 +434,7 @@ def _named(haystack: str, phrase: str) -> bool:
 
 
 def search_products(products: list[dict[str, Any]], query: str, limit: int = 30) -> dict[str, Any]:
-    """Find catalog filaments by brand, line, material, and color.
+    """Find catalog filaments by brand, line, material, color, or code.
 
     Every word has to occur. A short query returns nothing, so opening the
     form does not dump the catalog. ``truncated`` tells the panel to ask for
@@ -447,7 +447,8 @@ def search_products(products: list[dict[str, Any]], query: str, limit: int = 30)
     matched: list[dict[str, Any]] = []
     for product in products:
         haystack = " ".join(
-            str(product.get(field) or "") for field in ("brand", "line", "material", "color", "kind")
+            str(product.get(field) or "")
+            for field in ("brand", "line", "material", "color", "kind", "barcode")
         ).casefold()
         if all(token in haystack for token in tokens):
             matched.append(product)
@@ -1250,6 +1251,218 @@ def _identify_product(
     return None
 
 
+_PLA_PLUS = re.compile(r"PLA\s*\+", re.I)
+_SEPARATE_PC = re.compile(r"\bPC\b", re.I)
+_RAINBOW_WORD = re.compile(r"rainbow|regenbogen", re.I)
+_VARIANT_LINE = re.compile(r"^\d{2,3}$")
+
+
+def _separate_pc(text: str) -> bool:
+    """A PC word of its own. ``1PC`` is a quantity, ``1 PC`` is the polymer."""
+    return bool(_SEPARATE_PC.search(text or ""))
+
+
+def _has_pla_plus(text: str) -> bool:
+    return bool(_PLA_PLUS.search(text or ""))
+
+
+def _variant_token(text: str, color: str) -> str:
+    """A color that is only a number, or a short number on its own line."""
+    named = str(color or "").strip()
+    if re.fullmatch(r"\d{1,3}", named):
+        return named
+    for raw_line in (text or "").splitlines():
+        token = raw_line.strip()
+        if _VARIANT_LINE.fullmatch(token):
+            return token
+    if _RAINBOW_WORD.search(text or ""):
+        match = re.search(r"\b(?:PLA|PETG|ABS|ASA|TPU)\b[^\d\n]{0,40}(\d{2,3})\b", text or "", re.I)
+        if match:
+            return match.group(1)
+    return ""
+
+
+def _color_name_from_line(line: str) -> str:
+    text = re.sub(
+        r"\b(PCTG|PETG|PLA|ABS|ASA|TPU|Nylon|PVA|PP|PC)\b",
+        " ",
+        line or "",
+        flags=re.I,
+    )
+    text = re.sub(r"\s+", " ", text).strip()
+    return text or str(line or "").strip()
+
+
+def _conflict_quote(text: str, line: str) -> str:
+    for raw_line in (text or "").splitlines():
+        if _PLA_PLUS.search(raw_line) and _SEPARATE_PC.search(raw_line):
+            return raw_line.strip()[:160]
+    for raw_line in (text or "").splitlines():
+        if _PLA_PLUS.search(raw_line):
+            return raw_line.strip()[:160]
+    if line:
+        return line
+    if re.search(r"PLA\s*\+\s*2", text or "", re.I):
+        return "PLA+ 2.0"
+    return "PLA+"
+
+
+def _rainbow_offer(inventory: Any, brand: str, variant: str) -> dict[str, Any] | None:
+    """One shelf line of this brand, such as Transparent Rainbow, for a number that is not a color."""
+    if inventory is None or not brand:
+        return None
+    sample: dict[str, Any] | None = None
+    example = ""
+    line = ""
+    for product in inventory.products.values():
+        if str(product.get("brand") or "").casefold() != brand.casefold():
+            continue
+        product_line = str(product.get("line") or "")
+        if not _RAINBOW_WORD.search(product_line):
+            continue
+        number = str(product.get("variant") or product.get("color") or "").strip()
+        if sample is None:
+            sample = product
+            line = product_line
+        if re.fullmatch(r"\d{1,3}", number):
+            sample = product
+            line = product_line
+            example = number
+            break
+    if sample is None:
+        return None
+    label = f"Rainbow {example}".strip() if example else "Rainbow"
+    return {
+        "field": "line",
+        "prompt": f"gleiche Linie wie {label}?",
+        "line": line,
+        "color": _color_name_from_line(line),
+        "color_hex": sample.get("color_hex") or "#B8A8C2",
+        "density": sample.get("density") or 1.22,
+        "material": sample.get("material") or "PLA",
+        "variant": variant,
+    }
+
+
+def _prepare_scan(parsed: dict[str, Any], text: str, inventory: Any) -> dict[str, Any]:
+    """Do not choose between PLA+ and PC, and do not treat a number as a color."""
+    questions: list[dict[str, Any]] = []
+    reading = text or ""
+    conflict = _has_pla_plus(reading) and _separate_pc(reading)
+    if conflict:
+        line = str(parsed.get("line") or "").strip()
+        if "pla" not in line.casefold():
+            line = "PLA+ 2.0" if re.search(r"PLA\s*\+\s*2", reading, re.I) else "PLA+"
+            parsed["line"] = line
+        parsed["material"] = ""
+        questions.append(
+            {
+                "field": "material",
+                "prompt": "PLA+ oder PC?",
+                "options": [
+                    {"value": "PLA", "label": "PLA+"},
+                    {"value": "PC", "label": "PC"},
+                ],
+                "quote": _conflict_quote(reading, str(parsed.get("line") or "")),
+            }
+        )
+    variant = _variant_token(reading, str(parsed.get("color") or ""))
+    if variant and not conflict:
+        parsed["variant"] = variant
+        if re.fullmatch(r"\d{1,3}", str(parsed.get("color") or "").strip()):
+            parsed["color"] = ""
+        line = str(parsed.get("line") or "").strip()
+        material = str(parsed.get("material") or "").strip()
+        if line.casefold() in {"", "pla", material.casefold()}:
+            parsed["line"] = ""
+    rainbow = bool(_RAINBOW_WORD.search(reading))
+    if rainbow and not conflict and (parsed.get("brand") or re.search(r"\bPLA\b", reading, re.I)):
+        if "rainbow" not in str(parsed.get("line") or "").casefold():
+            parsed["line"] = "PLA Transparent Rainbow"
+        if not parsed.get("material"):
+            parsed["material"] = "PLA"
+        if not str(parsed.get("color") or "").strip():
+            parsed["color"] = "Transparent Rainbow"
+        if variant:
+            parsed["variant"] = variant
+    offer = None
+    if not conflict and (variant or rainbow):
+        offer = _rainbow_offer(
+            inventory,
+            str(parsed.get("brand") or ""),
+            variant or str(parsed.get("variant") or ""),
+        )
+        if offer:
+            questions.append(offer)
+    confirm = bool(conflict or variant or (rainbow and (parsed.get("brand") or re.search(r"\bPLA\b", reading, re.I))))
+    return {
+        "confirm": confirm,
+        "block_catalog": conflict,
+        "questions": questions,
+        "variant": variant or str(parsed.get("variant") or ""),
+    }
+
+
+def apply_scan_question(product: dict[str, Any], question: dict[str, Any]) -> dict[str, Any]:
+    """Copy a confirmed line, such as Transparent Rainbow, onto the draft."""
+    updated = dict(product or {})
+    if question.get("field") != "line":
+        return updated
+    updated["line"] = question.get("line") or updated.get("line") or ""
+    updated["color"] = question.get("color") or updated.get("color") or ""
+    updated["material"] = question.get("material") or updated.get("material") or ""
+    if question.get("color_hex"):
+        updated["color_hex"] = question.get("color_hex")
+    if question.get("density") not in (None, ""):
+        updated["density"] = question.get("density")
+    updated["variant"] = question.get("variant") if question.get("variant") not in (None, "") else updated.get("variant") or ""
+    updated["kind"] = filament_type(str(updated.get("line") or ""), str(updated.get("material") or ""))
+    return updated
+
+
+def _confirm_scan(
+    parsed: dict[str, Any],
+    explicit: str,
+    codes: list[str],
+    settled: dict[str, Any],
+) -> dict[str, Any]:
+    """A draft the user still has to confirm. Nothing is stored here."""
+    raw_code = explicit or (codes[0] if codes else "")
+    code = stored_identifier(raw_code) or ""
+    nominal = parsed.get("nominal")
+    try:
+        weight = float(nominal) if nominal else 1000.0
+    except (TypeError, ValueError):
+        weight = 1000.0
+    material = str(parsed.get("material") or "")
+    line = str(parsed.get("line") or "")
+    product = {
+        "barcode": code,
+        "brand": str(parsed.get("brand") or ""),
+        "line": line,
+        "material": material,
+        "color": str(parsed.get("color") or ""),
+        "color_hex": "#9E9E9E",
+        "diameter": 1.75,
+        "nominal_weight": weight,
+        "density": 1.24,
+        "source": "label",
+        "variant": settled.get("variant") or "",
+        "kind": filament_type(line, material) if line else "",
+    }
+    return {
+        "status": "confirm",
+        "source": "label",
+        "code": code,
+        "product": product,
+        "parsed": parsed,
+        "matches": [],
+        "other_colors": [],
+        "questions": settled.get("questions") or [],
+        "variant": settled.get("variant") or "",
+    }
+
+
 def resolve_label(
     inventory: Any,
     index: dict[str, dict[str, Any]],
@@ -1314,6 +1527,12 @@ def resolve_label(
             parsed["color"] = _article_color(reading)
         if not parsed["brand"]:
             parsed["brand"] = "Snapmaker"
+    settled = _prepare_scan(parsed, reading, inventory) if reading else {
+        "confirm": False,
+        "block_catalog": False,
+        "questions": [],
+        "variant": "",
+    }
 
     for raw in codes:
         spool = inventory.spool_from_code(raw) if inventory is not None else None
@@ -1328,15 +1547,16 @@ def resolve_label(
             return finish({"status": "known", "source": "inventory", "code": raw, "product": product, "parsed": parsed})
 
     deferred: dict[str, Any] | None = None
-    for raw in codes:
-        item = lookup_item(index, raw)
-        if item is None:
-            continue
-        bound = _known_product(inventory, item, raw, parsed)
-        if bound.get("source") == "inventory":
-            return finish(bound)
-        deferred = bound
-        break
+    if not settled["block_catalog"]:
+        for raw in codes:
+            item = lookup_item(index, raw)
+            if item is None:
+                continue
+            bound = _known_product(inventory, item, raw, parsed)
+            if bound.get("source") == "inventory":
+                return finish(bound)
+            deferred = bound
+            break
 
     if deferred is not None:
         return finish(deferred)
@@ -1374,6 +1594,9 @@ def resolve_label(
             pending_near = None
     else:
         pending_near = None
+
+    if settled["confirm"]:
+        return finish(_confirm_scan(parsed, explicit, codes, settled))
 
     identity = _identify_product(inventory, products, parsed, explicit, codes)
     if identity is not None:

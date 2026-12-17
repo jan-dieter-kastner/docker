@@ -1,12 +1,15 @@
 """Async Moonraker API client for the Snapmaker U1."""
+
 from __future__ import annotations
 
 import asyncio
 import dataclasses
+import inspect
 import json
 import logging
 import re
 import time
+from collections.abc import AsyncIterator
 from typing import Any, Callable, Optional
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
@@ -60,12 +63,16 @@ from .const import (
     WS_NOTIFY_TIMELAPSE_EVENT,
     ENDPOINT_HISTORY_TOTALS,
     ENDPOINT_MACHINE_SYSTEM_INFO,
+    STATE_PAUSED,
+    STATE_PRINTING,
     WS_METHOD_UPGRADE_CHECK,
 )
 from .const import (
     ENDPOINT_FILES_DIRECTORY,
     ENDPOINT_HISTORY_LIST,
+    ENDPOINT_FILES_MOVE,
     ENDPOINT_MACHINE_REBOOT,
+    ENDPOINT_SERVER_RESTART,
     WS_NOTIFY_PROC_STAT_UPDATE,
     WS_NOTIFY_FILE_PULL_PROGRESS,
     ENDPOINT_USERDATA_SPACE,
@@ -73,6 +80,7 @@ from .const import (
 from .firmware import FirmwareUpdateInfo, parse_upgrade_check
 from . import snapmaker_status as sm
 from . import extras_status as ex
+from .preheat import plan_preheat
 from .thumbnails import pick_thumbnail
 from .models import (
     ChamberDeviceData,
@@ -109,6 +117,15 @@ CONNECTION_CANNOT_CONNECT = "cannot_connect"
 
 class SnapmakerAuthError(Exception):
     """The printer rejected the API key (HTTP 401)."""
+
+
+def _printer_file_path(filename: str) -> str:
+    """A file path inside a Moonraker root, refusing anything that leaves it."""
+    path = filename.replace("\\", "/").strip().lstrip("/")
+    parts = path.split("/")
+    if not path or any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"Not a valid file name: {filename!r}")
+    return path
 
 
 def _raise_for_status(resp: aiohttp.ClientResponse) -> None:
@@ -175,6 +192,16 @@ REQUEST_TIMEOUT = 10
 # printer carried them out.
 COMMAND_TIMEOUT = 600
 
+# Jog speeds (mm/min) for move_axis: X/Y at 100 mm/s, Z at 10 mm/s
+JOG_FEED_RATES = {"X": 6000, "Y": 6000, "Z": 600}
+# Filament feed speed (mm/s) for extrude
+DEFAULT_EXTRUDE_SPEED = 5
+
+
+def _gcode_number(value: float) -> str:
+    """A G-code argument without exponent notation (1e-05 breaks parsing)."""
+    return f"{value:.3f}".rstrip("0").rstrip(".") or "0"
+
 
 def _product_info(data: Any) -> dict[str, Any] | None:
     """Snapmaker's product_info from a /machine/system_info reply."""
@@ -210,6 +237,35 @@ SNAPMAKER_OBJECTS = (
 HOST_LOAD_NOTIFY_INTERVAL = 30.0
 
 
+def _positive_float(value: Any) -> float | None:
+    """A metadata number above zero, else None (missing, zero or not a number)."""
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
+def _url_host(host: str) -> str:
+    """Host as written in a URL: an IPv6 address goes in brackets."""
+    if ":" in host and not host.startswith("["):
+        return f"[{host}]"
+    return host
+
+
+def printer_url(host: str, port: int, websocket: bool = False) -> str:
+    """Base URL of a printer: https on port 443, no port shown on 80 and 443."""
+    secure = port == 443
+    if websocket:
+        scheme = "wss" if secure else "ws"
+    else:
+        scheme = "https" if secure else "http"
+    netloc = _url_host(host) if port in (80, 443) else f"{_url_host(host)}:{port}"
+    return f"{scheme}://{netloc}"
+
+
 def _is_snapmaker_object(name: str) -> bool:
     return name in SNAPMAKER_OBJECTS or ex.tangle_sensor_index(name) is not None
 
@@ -227,16 +283,22 @@ class SnapmakerClient:
         port: int = 80,
         api_key: Optional[str] = None,
         session: Optional[aiohttp.ClientSession] = None,
+        refresh_interval: int = 0,
     ) -> None:
         self.host = host
         self.port = port
         self.api_key = api_key
+        self.refresh_interval = refresh_interval
 
         self._session = session
         self._own_session = session is None
 
         self._ws: Optional[aiohttp.ClientWebSocketResponse] = None
         self._ws_task: Optional[asyncio.Task] = None
+        # Metadata fetches and withheld-update flushes, cancelled on stop
+        self._background_tasks: set[asyncio.Task[None]] = set()
+        # Sends an update withheld by refresh_interval once it ends
+        self._flush_handle: Optional[asyncio.TimerHandle] = None
         self._request_id = 0
         self._pending_requests: dict[int, asyncio.Future] = {}
         # WebSocket error messages already logged as warnings
@@ -297,23 +359,20 @@ class SnapmakerClient:
         self._max_reconnect_delay = 60
         self._should_reconnect = True
 
+        # Timestamp of the last refresh update (monotonic time)
+        self._last_refresh: float = 0
+
     # ------------------------------------------------------------------
     # Properties
     # ------------------------------------------------------------------
 
     @property
     def base_url(self) -> str:
-        if self.port in (80, 443):
-            scheme = "https" if self.port == 443 else "http"
-            return f"{scheme}://{self.host}"
-        return f"http://{self.host}:{self.port}"
+        return printer_url(self.host, self.port)
 
     @property
     def ws_url(self) -> str:
-        if self.port in (80, 443):
-            scheme = "wss" if self.port == 443 else "ws"
-            return f"{scheme}://{self.host}{WS_ENDPOINT}"
-        return f"ws://{self.host}:{self.port}{WS_ENDPOINT}"
+        return f"{printer_url(self.host, self.port, websocket=True)}{WS_ENDPOINT}"
 
     @property
     def camera_stream_url(self) -> str:
@@ -500,7 +559,22 @@ class SnapmakerClient:
                 await self._ws_task
             except asyncio.CancelledError:
                 pass
+        if self._flush_handle is not None:
+            self._flush_handle.cancel()
+            self._flush_handle = None
+        tasks = list(self._background_tasks)
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._background_tasks.clear()
         await self._close_own_session()
+
+    def _run_in_background(self, coro: Any) -> None:
+        """Run a coroutine without waiting for it; async_stop cancels it."""
+        task = asyncio.create_task(coro)
+        self._background_tasks.add(task)
+        task.add_done_callback(self._background_tasks.discard)
 
     # ------------------------------------------------------------------
     # Dynamic object discovery
@@ -983,6 +1057,21 @@ class SnapmakerClient:
 
         self._timelapse_refresh_task = asyncio.create_task(refresh())
 
+    async def stream_timelapse(
+        self, filename: str, chunk_size: int = 1 << 16
+    ) -> AsyncIterator[bytes]:
+        """Yield a timelapse video from the printer in chunks."""
+        path = _printer_file_path(filename)
+        async with self._session.get(
+            f"{self.base_url}/server/files/timelapse/{quote(path)}",
+            headers=self.headers,
+            # Large videos over Wi-Fi: no total limit, but don't hang on a stall
+            timeout=aiohttp.ClientTimeout(total=None, sock_read=REQUEST_TIMEOUT * 3),
+        ) as resp:
+            _raise_for_status(resp)
+            async for chunk in resp.content.iter_chunked(chunk_size):
+                yield chunk
+
     def timelapse_url(self, filename: str) -> str:
         """Download URL of a file in Moonraker's "timelapse" root."""
         return f"{self.base_url}/server/files/timelapse/{quote(filename)}"
@@ -1237,6 +1326,7 @@ class SnapmakerClient:
     async def _process_status(self, status: dict[str, Any]) -> None:
         """Parse a Moonraker status dict and update the data model."""
         changed = False
+        instant_change = False
 
         if "webhooks" in status:
             wh = status["webhooks"]
@@ -1244,14 +1334,15 @@ class SnapmakerClient:
                 self._data.klipper_state = wh["state"]
             if "state_message" in wh:
                 self._data.klipper_message = wh["state_message"]
-            changed = True
+            instant_change = True
 
         if "print_stats" in status:
             ps = status["print_stats"]
-            if "state" in ps:
-                self._data.print_stats.state = ps["state"]
-            if "filename" in ps:
-                self._data.print_stats.filename = ps.get("filename") or ""
+            if self._update_print_stats_state(ps):
+                # Print events and the print state shouldn't wait out the
+                # refresh interval
+                instant_change = True
+
             if "total_duration" in ps:
                 self._data.print_stats.total_duration = ps["total_duration"]
             if "print_duration" in ps:
@@ -1361,7 +1452,7 @@ class SnapmakerClient:
                 self._data.work_light_on = any(
                     (value or 0) > 0 for channel in color_data for value in channel
                 )
-                changed = True
+                instant_change = True
 
         # Dynamic filament switch sensors
         for key in self._filament_sensor_keys:
@@ -1374,7 +1465,7 @@ class SnapmakerClient:
                     sensor.enabled = fs["enabled"]
                 if "filament_detected" in fs:
                     sensor.filament_detected = fs["filament_detected"]
-                changed = True
+                instant_change = True
 
         # Dynamic temperature sensors (chamber, MCU, etc.)
         for key in self._temp_sensor_keys:
@@ -1433,8 +1524,62 @@ class SnapmakerClient:
             self._update_top_cover(status[PURIFIER_OBJECT])
             changed = True
 
-        if changed:
-            await self._notify_callbacks()
+        if changed and not instant_change:
+            wait = self.refresh_interval - (time.monotonic() - self._last_refresh)
+            if self.refresh_interval <= 0 or wait <= 0:
+                instant_change = True
+            elif self._flush_handle is None:
+                # Send it when the interval ends, even if nothing else comes
+                self._flush_handle = asyncio.get_running_loop().call_later(
+                    wait, self._flush_withheld_update
+                )
+        if instant_change:
+            await self._send_update()
+
+    async def _send_update(self) -> None:
+        """Pass the data on now; this covers any withheld update."""
+        if self._flush_handle is not None:
+            self._flush_handle.cancel()
+            self._flush_handle = None
+        self._last_refresh = time.monotonic()
+        await self._notify_callbacks()
+
+    def _flush_withheld_update(self) -> None:
+        self._flush_handle = None
+        self._run_in_background(self._send_update())
+
+    def _update_print_stats_state(self, ps: dict[str, Any]) -> bool:
+        """Apply print_stats' state and file name; True when the state changed.
+
+        Fetches the file's metadata for a new file, and again when a print of
+        the same file starts (it may have been sliced again). Full status
+        updates (HTTP polls, WebSocket reconnects) repeat the file name, and
+        don't fetch it again.
+        """
+        stats = self._data.print_stats
+        previous_state = stats.state
+        if "state" in ps:
+            stats.state = ps["state"]
+        fetch = False
+        if "filename" in ps:
+            filename = ps.get("filename") or ""
+            if filename != stats.filename:
+                stats.filename = filename
+                stats.filament_total = None
+                stats.estimated_time = None
+                stats.filament_weight = None
+                fetch = bool(filename)
+        state_changed = stats.state != previous_state
+        if (
+            state_changed
+            and stats.state == STATE_PRINTING
+            and previous_state != STATE_PAUSED
+            and stats.filename
+        ):
+            fetch = True
+        if fetch:
+            self._run_in_background(self._fetch_file_metadata(stats.filename))
+        return state_changed
 
     def _process_snapmaker_objects(self, status: dict[str, Any]) -> bool:
         """Snapmaker's own objects (machine state, AI checks, feeders...)."""
@@ -1542,7 +1687,7 @@ class SnapmakerClient:
     async def _notify_callbacks(self) -> None:
         for cb in list(self._callbacks):
             try:
-                if asyncio.iscoroutinefunction(cb):
+                if inspect.iscoroutinefunction(cb):
                     await cb(self._data)
                 else:
                     cb(self._data)
@@ -1599,6 +1744,30 @@ class SnapmakerClient:
             raise
         except Exception as exc:
             _LOGGER.debug("Could not fetch printer info: %s", exc)
+
+    async def _fetch_file_metadata(self, filename: str) -> None:
+        """Fetch a file's metadata without blocking status processing."""
+        try:
+            _LOGGER.debug("Fetching metadata for file: %s", filename)
+            data = await self._get(
+                ENDPOINT_FILES_METADATA, params={"filename": filename}
+            )
+            stats = self._data.print_stats
+            if filename != stats.filename:
+                return  # another file started meanwhile
+            result = data.get("result")
+            if not isinstance(result, dict):
+                result = {}
+            stats.filament_total = _positive_float(result.get("filament_total"))
+            stats.estimated_time = _positive_float(result.get("estimated_time"))
+            stats.filament_weight = _positive_float(result.get("filament_weight_total"))
+            await self._send_update()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _LOGGER.debug(
+                "Could not fetch metadata for G-code file %s: %s", filename, exc
+            )
 
     async def _fetch_printer_state(self) -> None:
         """Fetch current printer state via HTTP (used for init and fallback)."""
@@ -1757,6 +1926,20 @@ class SnapmakerClient:
     # ------------------------------------------------------------------
     # Printer control commands
     # ------------------------------------------------------------------
+
+    async def delete_file(self, filename: str) -> None:
+        """Delete a G-code file from the printer.
+
+        Refuses the file of the print that is running or paused.
+        """
+        path = _printer_file_path(filename)
+        self._refuse_printing_file(path)
+        async with self._session.delete(
+            f"{self.base_url}{ENDPOINT_FILES_GCODES}{quote(path)}",
+            headers=self.headers,
+            timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT),
+        ) as resp:
+            _raise_for_status(resp)
 
     async def pause_print(self) -> None:
         """Pause the active print."""
@@ -2046,11 +2229,121 @@ class SnapmakerClient:
             # Moonraker may go down before it answers: the reboot is under way
             _LOGGER.debug("Connection closed while rebooting the printer: %s", exc)
 
+    async def restart_moonraker(self) -> None:
+        """Restart Moonraker, the printer's API server; the client reconnects."""
+        try:
+            await self._post(ENDPOINT_SERVER_RESTART)
+        except (aiohttp.ServerDisconnectedError, aiohttp.ClientConnectionError) as exc:
+            # Moonraker may go down before it answers: the restart is under way
+            _LOGGER.debug("Connection closed while restarting Moonraker: %s", exc)
+
+    async def move_file(self, source: str, destination: str) -> None:
+        """Move or rename a G-code file on the printer.
+
+        Both paths are inside the gcodes folder; a missing folder in the
+        destination is created by Moonraker. Refuses the file being printed.
+        """
+        src = _printer_file_path(source)
+        dest = _printer_file_path(destination)
+        if src == dest:
+            raise ValueError("The new name is the same as the old one")
+        self._refuse_printing_file(src)
+        await self._post(
+            ENDPOINT_FILES_MOVE, {"source": f"gcodes/{src}", "dest": f"gcodes/{dest}"}
+        )
+
+    async def load_bed_mesh(self, profile: str) -> None:
+        """Load a saved bed mesh profile (BED_MESH_PROFILE LOAD=...)."""
+        mesh = self._data.bed_mesh
+        known = mesh.profiles if mesh else []
+        if profile not in known:
+            raise ValueError(
+                f"No saved bed mesh called {profile!r}; saved: {', '.join(known) or 'none'}"
+            )
+        if any(ch.isspace() or ch in "\"'=;#" for ch in profile):
+            raise ValueError(f"Can't load a bed mesh named {profile!r} from Home Assistant")
+        await self.execute_gcode(f"BED_MESH_PROFILE LOAD={profile}")
+
+    async def preheat(self, nozzle: int | None = None, bed: int | None = None) -> None:
+        """Heat the bed and every nozzle with filament in it.
+
+        Temperatures come from each spool (its RFID tag, or its material);
+        ``nozzle`` and ``bed`` override them. Addresses each heater directly,
+        so no tool change happens.
+        """
+        plan = plan_preheat(self._data, nozzle, bed)
+        lines = [f"M140 S{plan.bed}"] + [
+            f"SET_HEATER_TEMPERATURE HEATER={'extruder' if i == 0 else f'extruder{i}'} "
+            f"TARGET={temp}"
+            for i, temp in plan.nozzles.items()
+        ]
+        await self.execute_gcode("\n".join(lines))
+
+    def _refuse_printing_file(self, path: str) -> None:
+        stats = self._data.print_stats
+        printing = (stats.filename or "").replace("\\", "/").lstrip("/")
+        if stats.state in (STATE_PRINTING, STATE_PAUSED) and printing == path:
+            raise ValueError(f"{path} is being printed: cancel the print first")
+
     async def set_active_tool(self, tool_index: int) -> None:
         """Switch the active extruder tool (T0–T3)."""
         if not (0 <= tool_index <= 3):
             raise ValueError(f"Tool index must be 0–3, got {tool_index}")
         await self.execute_gcode(f"T{tool_index}")
+
+    async def move_axis(self, axis: str, distance: float) -> None:
+        """Jog one axis by ``distance`` mm, relative to where it is now.
+
+        The G-code state (absolute/relative mode, feed rate) is saved and
+        restored around the move, so a later command isn't left in relative
+        mode. Klipper itself refuses moves outside the axis limits.
+        """
+        axis = axis.upper()
+        if axis not in JOG_FEED_RATES:
+            raise ValueError(f"Axis must be X, Y or Z, got {axis}")
+        if not distance:
+            raise ValueError("Distance must not be 0")
+        if axis.lower() not in self._data.toolhead.homed_axes.lower():
+            raise ValueError(f"Home the {axis} axis before moving it")
+        await self._run_with_saved_state(
+            "ha_move_axis",
+            f"G91\nG1 {axis}{_gcode_number(distance)} F{JOG_FEED_RATES[axis]}",
+        )
+
+    async def extrude(self, length: float, speed: float = DEFAULT_EXTRUDE_SPEED) -> None:
+        """Push (positive) or pull back (negative) filament on the active tool.
+
+        Only the active tool: selecting another one would make the U1
+        physically change tools. ``speed`` is in mm/s.
+        """
+        if not length:
+            raise ValueError("Length must not be 0")
+        extruder_key = self._data.toolhead.active_extruder or "extruder"
+        extruder = self._data.extruders.get(extruder_key)
+        if extruder is not None and not extruder.can_extrude:
+            tool = "T0" if extruder_key == "extruder" else f"T{extruder_key[8:]}"
+            raise ValueError(
+                f"{tool} is too cold to extrude: heat the nozzle first"
+            )
+        await self._run_with_saved_state(
+            "ha_extrude",
+            f"M83\nG1 E{_gcode_number(length)} F{round(speed * 60)}",
+        )
+
+    async def _run_with_saved_state(self, name: str, script: str) -> None:
+        """Run ``script`` between SAVE_GCODE_STATE and RESTORE_GCODE_STATE.
+
+        Klipper stops a script at the first failing line ("Move out of
+        range", a cold nozzle), so the restore is sent on its own afterwards:
+        otherwise a failed jog would leave the printer in relative mode.
+        """
+        try:
+            await self.execute_gcode(f"SAVE_GCODE_STATE NAME={name}\n{script}")
+        finally:
+            try:
+                await self.execute_gcode(f"RESTORE_GCODE_STATE NAME={name}")
+            except Exception as exc:  # noqa: BLE001 - keep the original error
+                _LOGGER.warning("Could not restore the G-code state: %s", exc)
 
     async def start_camera_monitor(self) -> None:
         """Ask the stock firmware to write camera frames to monitor.jpg.
@@ -2127,7 +2420,7 @@ class SnapmakerClient:
         Used before following a printer to a new address: nothing secret is
         sent to the new address. None when it can't be read.
         """
-        base = f"http://{host}" if port == 80 else f"http://{host}:{port}"
+        base = printer_url(host, port)
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.get(
@@ -2147,11 +2440,7 @@ class SnapmakerClient:
         cls, host: str, port: int = 80, api_key: str | None = None
     ) -> str:
         """Return CONNECTION_OK, CONNECTION_INVALID_AUTH or CONNECTION_CANNOT_CONNECT."""
-        scheme = "https" if port == 443 else "http"
-        if port in (80, 443):
-            base = f"{scheme}://{host}"
-        else:
-            base = f"http://{host}:{port}"
+        base = printer_url(host, port)
         headers: dict[str, str] = {}
         if api_key:
             headers["X-Api-Key"] = api_key

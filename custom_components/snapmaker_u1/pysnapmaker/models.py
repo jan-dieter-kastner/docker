@@ -1,4 +1,5 @@
 """Data models for the Snapmaker U1 (Moonraker/Klipper) printer."""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -165,6 +166,10 @@ class PrintStats:
     # Klipper's error text for a failed print, and Snapmaker's coded error
     message: str = ""
     error: PrintError = field(default_factory=PrintError)
+    # From the G-code file's metadata (the slicer's figures), when known
+    filament_total: float | None = None  # mm
+    estimated_time: float | None = None  # seconds
+    filament_weight: float | None = None  # grams
 
 
 @dataclass
@@ -219,7 +224,7 @@ class FilamentSensor:
     """State of a single filament runout sensor."""
 
     enabled: bool = True
-    filament_detected: bool = True   # True = filament present
+    filament_detected: bool = True  # True = filament present
 
 
 @dataclass
@@ -318,6 +323,8 @@ class BedMesh:
     profile: Optional[str] = None
     range: Optional[float] = None  # mm, highest minus lowest point
     points: int = 0
+    # Names of the saved profiles
+    profiles: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -470,14 +477,37 @@ class SnapmakerPrinterData:
         """Estimated seconds remaining, or None when not calculable."""
         if not self.is_printing:
             return None
-        progress = self.virtual_sdcard.progress
-        elapsed = self.print_stats.print_duration
-        if progress <= 0 or elapsed <= 0:
+        if (
+            self.print_stats.estimated_time
+            and self.print_stats.filament_total
+            and self.print_stats.filament_used is not None
+        ):
+            # Use the G-Code estimated time and filament total to estimate remaining time.
+            total_estimated = self.print_stats.estimated_time
+            pcg = self.print_stats.filament_used / self.print_stats.filament_total
+            if pcg < 0:
+                return None
+            if pcg > 1.0:
+                return 0
+            return max(0, int(total_estimated * (1.0 - pcg)))
+        else:
+            # Fall back time remaining
+            progress = self.virtual_sdcard.progress
+            elapsed = self.print_stats.print_duration
+            if progress <= 0 or elapsed <= 0:
+                return None
+            if progress >= 1.0:
+                return 0
+            total_estimated = elapsed / progress
+            return max(0, int(total_estimated - elapsed))
+
+    @property
+    def filament_remaining(self) -> Optional[float]:
+        """Filament still to be used by this print (mm), from the slicer total."""
+        total = self.print_stats.filament_total
+        if total is None:
             return None
-        if progress >= 1.0:
-            return 0
-        total_estimated = elapsed / progress
-        return max(0, int(total_estimated - elapsed))
+        return round(max(0.0, total - (self.print_stats.filament_used or 0.0)), 1)
 
     @property
     def speed_factor_pct(self) -> int:

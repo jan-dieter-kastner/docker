@@ -39,6 +39,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     await _async_register_panel(hass)
     entry.async_on_unload(entry.add_update_listener(_async_reload))
+    entry.async_on_unload(manager.stop_printer)
+    await manager.async_watch_printer()
     hass.async_create_task(manager.async_refresh_catalog())
     return True
 

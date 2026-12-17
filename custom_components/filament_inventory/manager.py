@@ -54,6 +54,7 @@ class FilamentManager:
         self.catalog_products: list[dict[str, Any]] = []
         self.catalog_fetched_at: datetime | None = None
         self._refresh_lock = asyncio.Lock()
+        self._printer = None
 
     @property
     def low_stock_grams(self) -> float:
@@ -63,6 +64,12 @@ class FilamentManager:
     async def async_load(self) -> None:
         stored = await self._store.async_load()
         self.inventory = Inventory(stored)
+        changed = self.inventory.repair_known_rows()
+        if not self.inventory.tools_initialized:
+            self.inventory.preselect_tools()
+            changed = True
+        if changed:
+            await self._save()
         cached = await self._catalog_store.async_load()
         if cached:
             self.catalog = cached.get("items") or {}
@@ -149,6 +156,10 @@ class FilamentManager:
         self._publish()
         return self.state()
 
+    async def save_inventory(self) -> dict[str, Any]:
+        """Persist baselines and assignments without a weight change."""
+        return await self._save()
+
     def scan(self, raw: str, text: str = "") -> dict[str, Any]:
         """Identify a box label or a spool label. Does not create a spool."""
         code = (raw or "").strip()
@@ -191,6 +202,21 @@ class FilamentManager:
                 parsed=parsed,
                 text_useful=False,
                 catalog_ready=bool(self.catalog_products or self.catalog),
+            )
+        if status == "confirm":
+            return finish(
+                status="confirm",
+                source="label",
+                product=outcome.get("product") or {},
+                matching_spools=[],
+                code=outcome.get("code") or code,
+                parsed=parsed,
+                grams=parsed.get("grams"),
+                questions=outcome.get("questions") or [],
+                variant=outcome.get("variant") or "",
+                other_colors=[],
+                text_useful=bool(outcome.get("text_useful")),
+                scanned_code=code,
             )
         if status == "known":
             product = outcome.get("product") or {}
@@ -343,6 +369,43 @@ class FilamentManager:
     async def async_set_loaded(self, spool_id: str | None) -> dict[str, Any]:
         self.inventory.set_loaded(spool_id)
         return await self._save()
+
+    async def async_assign_tool(self, tool: str, spool_id: str | None) -> dict[str, Any]:
+        self.inventory.assign_tool(tool, spool_id)
+        return await self._save()
+
+    async def async_update_spool(self, spool_id: str, fields: dict[str, Any]) -> dict[str, Any]:
+        spool = self.inventory.get_spool(spool_id)
+        previous = float(spool["remaining_weight"])
+        self.inventory.update_spool(spool_id, fields)
+        if float(spool["remaining_weight"]) != previous:
+            return await self._after_weight_change(spool, previous)
+        state = await self._save()
+        state["spool"] = self.inventory.spool_view(spool)
+        return state
+
+    async def async_check_tools(self) -> dict[str, Any]:
+        """Warn about the current tool assignments. Does not change a spool weight."""
+        from .printer import PrinterWatch
+
+        watch = self._printer or PrinterWatch(self)
+        lines = await watch.notify_mismatches()
+        state = self.state()
+        state["warnings"] = lines
+        return state
+
+    async def async_watch_printer(self) -> None:
+        from .printer import PrinterWatch
+
+        if self._printer is not None:
+            return
+        self._printer = PrinterWatch(self)
+        await self._printer.async_start()
+
+    def stop_printer(self) -> None:
+        if self._printer is not None:
+            self._printer.async_stop()
+            self._printer = None
 
     async def _after_weight_change(self, spool: dict[str, Any], previous: float) -> dict[str, Any]:
         current = float(spool["remaining_weight"])

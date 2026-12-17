@@ -37,6 +37,16 @@ class SnapmakerButtonEntityDescription(ButtonEntityDescription):
     available_fn: Callable | None = None
 
 
+def _print_running(coordinator) -> bool:
+    data = coordinator.data
+    return bool(data.is_printing or data.is_paused)
+
+
+def _idle(coordinator) -> bool:
+    """Klipper ready and no print running or paused (homing would ruin it)."""
+    return bool(coordinator.data.is_ready and not _print_running(coordinator))
+
+
 BUTTON_DESCRIPTIONS: list[SnapmakerButtonEntityDescription] = [
     SnapmakerButtonEntityDescription(
         key="pause_print",
@@ -71,34 +81,59 @@ BUTTON_DESCRIPTIONS: list[SnapmakerButtonEntityDescription] = [
         translation_key="home_all",
         icon="mdi:home",
         press_fn=lambda client: client.home_axes(),
-        available_fn=lambda coordinator: coordinator.data.is_ready,
+        available_fn=lambda coordinator: _idle(coordinator),
     ),
     SnapmakerButtonEntityDescription(
         key="home_x",
         translation_key="home_x",
         icon="mdi:axis-x-arrow",
         press_fn=lambda client: client.home_axes("X"),
-        available_fn=lambda coordinator: coordinator.data.is_ready,
+        available_fn=lambda coordinator: _idle(coordinator),
     ),
     SnapmakerButtonEntityDescription(
         key="home_y",
         translation_key="home_y",
         icon="mdi:axis-y-arrow",
         press_fn=lambda client: client.home_axes("Y"),
-        available_fn=lambda coordinator: coordinator.data.is_ready,
+        available_fn=lambda coordinator: _idle(coordinator),
     ),
     SnapmakerButtonEntityDescription(
         key="home_z",
         translation_key="home_z",
         icon="mdi:axis-z-arrow",
         press_fn=lambda client: client.home_axes("Z"),
-        available_fn=lambda coordinator: coordinator.data.is_ready,
+        available_fn=lambda coordinator: _idle(coordinator),
     ),
     SnapmakerButtonEntityDescription(
         key="restart_klipper",
         translation_key="restart_klipper",
         icon="mdi:restart",
         press_fn=lambda client: client.restart_klipper(),
+        # Restarting Klipper ends a print. It stays usable whenever Klipper
+        # isn't ready: after a shutdown mid-print (e.g. thermal runaway) the
+        # print state can still read "printing", and restarting is the way out.
+        available_fn=lambda coordinator: not coordinator.data.is_ready
+        or not _print_running(coordinator),
+    ),
+    SnapmakerButtonEntityDescription(
+        key="restart_moonraker",
+        translation_key="restart_moonraker",
+        icon="mdi:server-network",
+        entity_category=EntityCategory.CONFIG,
+        press_fn=lambda client: client.restart_moonraker(),
+        # Klipper keeps printing, but the print loses its history entry and
+        # Home Assistant its connection for a while: not mid-print. Always
+        # available once Klipper is down, as the print state can still read
+        # "printing" after a shutdown mid-print.
+        available_fn=lambda coordinator: not coordinator.data.is_ready
+        or not _print_running(coordinator),
+    ),
+    SnapmakerButtonEntityDescription(
+        key="preheat",
+        translation_key="preheat",
+        icon="mdi:fire",
+        press_fn=lambda client: client.preheat(),
+        available_fn=_idle,
     ),
 ]
 
@@ -115,11 +150,6 @@ TOP_COVER_FILTER_RESET = SnapmakerButtonEntityDescription(
         and coordinator.data.top_cover.detected
     ),
 )
-
-
-def _idle(coordinator) -> bool:
-    data = coordinator.data
-    return bool(data.is_ready and not (data.is_printing or data.is_paused))
 
 
 # Snapmaker power-loss recovery: resume a print a power cut interrupted

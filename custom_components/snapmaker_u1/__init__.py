@@ -7,7 +7,13 @@ from collections.abc import Awaitable
 import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform, UnitOfTemperature
-from homeassistant.core import HomeAssistant, ServiceCall, callback
+from homeassistant.core import (
+    HomeAssistant,
+    ServiceCall,
+    ServiceResponse,
+    SupportsResponse,
+    callback,
+)
 from homeassistant.exceptions import (
     ConfigEntryAuthFailed,
     ConfigEntryNotReady,
@@ -44,7 +50,9 @@ from .frontend import (
     async_remove_lovelace_resource,
 )
 from .pysnapmaker import SnapmakerAuthError
+from .pysnapmaker.const import STATE_PAUSED, STATE_PRINTING
 from .pysnapmaker.popstatus import PopKnomiClient, PopStatusClient
+from .timelapse_backup import async_save_timelapse, media_content_id
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -83,6 +91,12 @@ SERVICE_SET_BED_TEMPERATURE = "set_bed_temperature"
 SERVICE_SET_NOZZLE_TEMPERATURE = "set_nozzle_temperature"
 SERVICE_START_PRINT = "start_print"
 SERVICE_EXCLUDE_OBJECT = "exclude_object"
+SERVICE_MOVE_AXIS = "move_axis"
+SERVICE_EXTRUDE = "extrude"
+SERVICE_DELETE_FILE = "delete_file"
+SERVICE_SAVE_TIMELAPSE = "save_timelapse"
+SERVICE_MOVE_FILE = "move_file"
+SERVICE_PREHEAT = "preheat"
 
 # Service schemas
 EXECUTE_GCODE_SCHEMA = vol.Schema(
@@ -123,6 +137,57 @@ EXCLUDE_OBJECT_SCHEMA = vol.Schema(
     }
 )
 
+MOVE_AXIS_SCHEMA = vol.Schema(
+    {
+        vol.Required("config_entry_id"): cv.string,
+        vol.Required("axis"): vol.All(cv.string, vol.Upper, vol.In(["X", "Y", "Z"])),
+        vol.Required("distance"): vol.All(
+            vol.Coerce(float), vol.Range(min=-300, max=300), vol.NotIn([0.0])
+        ),
+    }
+)
+EXTRUDE_SCHEMA = vol.Schema(
+    {
+        vol.Required("config_entry_id"): cv.string,
+        vol.Required("length"): vol.All(
+            vol.Coerce(float), vol.Range(min=-50, max=50), vol.NotIn([0.0])
+        ),
+        vol.Optional("speed", default=5): vol.All(
+            vol.Coerce(float), vol.Range(min=1, max=20)
+        ),
+    }
+)
+DELETE_FILE_SCHEMA = vol.Schema(
+    {
+        vol.Required("config_entry_id"): cv.string,
+        vol.Required("filename"): cv.string,
+    }
+)
+SAVE_TIMELAPSE_SCHEMA = vol.Schema(
+    {
+        vol.Required("config_entry_id"): cv.string,
+        vol.Optional("filename"): cv.string,
+    }
+)
+MOVE_FILE_SCHEMA = vol.Schema(
+    {
+        vol.Required("config_entry_id"): cv.string,
+        vol.Required("filename"): cv.string,
+        vol.Required("new_filename"): cv.string,
+    }
+)
+PREHEAT_SCHEMA = vol.Schema(
+    {
+        vol.Required("config_entry_id"): cv.string,
+        vol.Optional("nozzle_temperature"): vol.All(
+            vol.Coerce(int), vol.Range(min=0, max=300)
+        ),
+        vol.Optional("bed_temperature"): vol.All(
+            vol.Coerce(int), vol.Range(min=0, max=120)
+        ),
+    }
+)
+
 
 def _get_client(hass: HomeAssistant, call: ServiceCall):
     """Resolve the SnapmakerClient for a service call."""
@@ -132,9 +197,21 @@ def _get_client(hass: HomeAssistant, call: ServiceCall):
     )
     if coordinator is None or coordinator.client is None:
         raise ServiceValidationError(
-            f"No Snapmaker U1 entry found for config_entry_id '{entry_id}'"
+            f"The Snapmaker U1 with config_entry_id '{entry_id}' is not loaded: "
+            "check that it exists and that the printer is on and reachable"
         )
     return coordinator.client
+
+
+def _get_idle_client(hass: HomeAssistant, call: ServiceCall):
+    """The printer's client, refusing manual moves while a print is running."""
+    client = _get_client(hass, call)
+    if client.data.print_stats.state in (STATE_PRINTING, STATE_PAUSED):
+        raise ServiceValidationError(
+            "A print is running: moving the toolhead or the filament now would "
+            "ruin it. Cancel or finish the print first."
+        )
+    return client
 
 
 async def _run_command(command: Awaitable[None]) -> None:
@@ -177,6 +254,11 @@ def _register_services(hass: HomeAssistant) -> None:
 
     async def handle_start_print(call: ServiceCall) -> None:
         client = _get_client(hass, call)
+        if client.data.print_stats.state in (STATE_PRINTING, STATE_PAUSED):
+            raise ServiceValidationError(
+                "A print is already running. Cancel or finish it before starting "
+                f"{call.data['filename']}."
+            )
         await _run_command(client.start_print(call.data["filename"]))
 
     hass.services.async_register(
@@ -206,9 +288,88 @@ def _register_services(hass: HomeAssistant) -> None:
         DOMAIN, SERVICE_EXCLUDE_OBJECT, handle_exclude_object, EXCLUDE_OBJECT_SCHEMA
     )
 
+    async def handle_move_axis(call: ServiceCall) -> None:
+        client = _get_idle_client(hass, call)
+        await _run_command(client.move_axis(call.data["axis"], call.data["distance"]))
+
+    async def handle_extrude(call: ServiceCall) -> None:
+        client = _get_idle_client(hass, call)
+        await _run_command(client.extrude(call.data["length"], call.data["speed"]))
+
+    hass.services.async_register(
+        DOMAIN, SERVICE_MOVE_AXIS, handle_move_axis, MOVE_AXIS_SCHEMA
+    )
+    hass.services.async_register(DOMAIN, SERVICE_EXTRUDE, handle_extrude, EXTRUDE_SCHEMA)
+
+    async def handle_delete_file(call: ServiceCall) -> None:
+        client = _get_client(hass, call)
+        await _run_command(client.delete_file(call.data["filename"]))
+
+    async def handle_save_timelapse(call: ServiceCall) -> ServiceResponse:
+        client = _get_client(hass, call)
+        filename = call.data.get("filename") or client.data.last_timelapse
+        if not filename:
+            raise ServiceValidationError(
+                "The printer has no timelapse video yet: give a file name, or "
+                "record a print with timelapse on"
+            )
+        result: dict[str, str] = {}
+
+        async def save() -> None:
+            path = await async_save_timelapse(hass, client, filename)
+            result["path"] = str(path)
+            content_id = media_content_id(hass, path)
+            if content_id:
+                result["media_content_id"] = content_id
+
+        await _run_command(save())
+        return result
+
+    hass.services.async_register(
+        DOMAIN, SERVICE_DELETE_FILE, handle_delete_file, DELETE_FILE_SCHEMA
+    )
+
+    async def handle_move_file(call: ServiceCall) -> None:
+        client = _get_client(hass, call)
+        await _run_command(
+            client.move_file(call.data["filename"], call.data["new_filename"])
+        )
+
+    async def handle_preheat(call: ServiceCall) -> None:
+        client = _get_client(hass, call)
+        if client.data.print_stats.state in (STATE_PRINTING, STATE_PAUSED):
+            raise ServiceValidationError(
+                "A print is running: preheating would change its temperatures"
+            )
+        if not client.data.is_ready:
+            raise ServiceValidationError(
+                "Klipper isn't ready: restart it or clear the error, then preheat"
+            )
+        await _run_command(
+            client.preheat(
+                call.data.get("nozzle_temperature"), call.data.get("bed_temperature")
+            )
+        )
+
+    hass.services.async_register(DOMAIN, SERVICE_MOVE_FILE, handle_move_file, MOVE_FILE_SCHEMA)
+    hass.services.async_register(DOMAIN, SERVICE_PREHEAT, handle_preheat, PREHEAT_SCHEMA)
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_SAVE_TIMELAPSE,
+        handle_save_timelapse,
+        SAVE_TIMELAPSE_SCHEMA,
+        supports_response=SupportsResponse.OPTIONAL,
+    )
+
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
-    """Register the bundled dashboard card."""
+    """Register the services and the bundled dashboard card.
+
+    The services are registered here, not per entry, so they exist even when
+    no printer has loaded (e.g. it was off when Home Assistant started): a
+    call then fails with a clear error instead of "action not found".
+    """
+    _register_services(hass)
     try:
         await async_register_frontend(hass)
     except Exception:  # noqa: BLE001 - the card is optional; never block setup
@@ -326,10 +487,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
 
     try:
-        # Register services only once (first loaded entry)
-        if not hass.services.has_service(DOMAIN, SERVICE_EXECUTE_GCODE):
-            _register_services(hass)
-
         await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
         _apply_temperature_unit(hass, entry)
         await async_ensure_card_resource(hass)
@@ -424,18 +581,6 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
     if coordinator:
         await coordinator.async_shutdown()
-
-    # Unregister services when the last entry is removed
-    if not hass.data.get(DOMAIN):
-        for svc in (
-            SERVICE_EXECUTE_GCODE,
-            SERVICE_SET_BED_TEMPERATURE,
-            SERVICE_SET_NOZZLE_TEMPERATURE,
-            SERVICE_START_PRINT,
-            SERVICE_EXCLUDE_OBJECT,
-        ):
-            hass.services.async_remove(DOMAIN, svc)
-
     return unload_ok
 
 

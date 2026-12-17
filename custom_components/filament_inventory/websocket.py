@@ -28,6 +28,9 @@ def async_register_websocket(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, ws_length)
     websocket_api.async_register_command(hass, ws_archive)
     websocket_api.async_register_command(hass, ws_loaded)
+    websocket_api.async_register_command(hass, ws_assign_tool)
+    websocket_api.async_register_command(hass, ws_edit)
+    websocket_api.async_register_command(hass, ws_check_tools)
     hass.data.setdefault(DOMAIN, {})["ws"] = True
 
 
@@ -198,6 +201,57 @@ async def ws_archive(hass, connection, msg):
         connection.send_result(msg["id"], result)
     except InventoryError as err:
         connection.send_error(msg["id"], websocket_api.ERR_INVALID_FORMAT, str(err))
+
+
+@websocket_api.websocket_command(
+    {
+        _TYPE: "filament_inventory/assign_tool",
+        vol.Required("tool"): str,
+        vol.Optional("spool_id"): str,
+    }
+)
+@websocket_api.async_response
+async def ws_assign_tool(hass, connection, msg):
+    """Assign one shelf spool to a printer tool. An empty spool clears the slot."""
+    manager = _manager_or_error(hass, connection, msg)
+    if not manager:
+        return
+    try:
+        result = await manager.async_assign_tool(msg["tool"], msg.get("spool_id") or None)
+        connection.send_result(msg["id"], result)
+    except InventoryError as err:
+        connection.send_error(msg["id"], websocket_api.ERR_INVALID_FORMAT, str(err))
+
+
+@websocket_api.websocket_command(
+    {
+        _TYPE: "filament_inventory/edit",
+        vol.Required("spool_id"): str,
+        vol.Required("spool"): dict,
+    }
+)
+@websocket_api.async_response
+async def ws_edit(hass, connection, msg):
+    """Update the product a shelf spool uses, and its remaining weight."""
+    manager = _manager_or_error(hass, connection, msg)
+    if not manager:
+        return
+    try:
+        result = await manager.async_update_spool(msg["spool_id"], msg["spool"])
+        connection.send_result(msg["id"], result)
+    except InventoryError as err:
+        connection.send_error(msg["id"], websocket_api.ERR_INVALID_FORMAT, str(err))
+
+
+@websocket_api.websocket_command({_TYPE: "filament_inventory/check_tools"})
+@websocket_api.async_response
+async def ws_check_tools(hass, connection, msg):
+    """Post the tool warning. Does not deduct filament."""
+    manager = _manager_or_error(hass, connection, msg)
+    if not manager:
+        return
+    result = await manager.async_check_tools()
+    connection.send_result(msg["id"], result)
 
 
 @websocket_api.websocket_command(

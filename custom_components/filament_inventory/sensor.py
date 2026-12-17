@@ -11,6 +11,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN, SIGNAL_UPDATE
 from .entity import FilamentEntity
+from .inventory import spool_name
 from .manager import FilamentManager
 
 
@@ -113,8 +114,7 @@ class SpoolSensor(FilamentEntity, SensorEntity):
     def name(self) -> str:
         view = self.manager.inventory.spool_view(self.manager.inventory.get_spool(self.spool_id))
         product = view["product"]
-        line = f" {product['line']}" if product["line"] else ""
-        return f"{product['brand']}{line} {product['color']}"
+        return spool_name(product)
 
     @property
     def native_value(self) -> float | None:
@@ -134,6 +134,7 @@ class SpoolSensor(FilamentEntity, SensorEntity):
             "line": product["line"],
             "material": product["material"],
             "color": product["color"],
+            "variant": product.get("variant") or "",
             "color_hex": product["color_hex"],
             "diameter": product["diameter"],
             "nominal_weight": product["nominal_weight"],

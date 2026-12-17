@@ -1,4 +1,4 @@
-"""Image platform: preview thumbnail of the file being printed."""
+"""Image platform: preview thumbnail of the file being printed, and the print snapshot."""
 from __future__ import annotations
 
 import asyncio
@@ -13,7 +13,9 @@ from homeassistant.util import dt as dt_util
 
 from .const import DOMAIN, unique_id_prefix
 from .pysnapmaker import SnapmakerAuthError
+from .pysnapmaker.const import STATE_PAUSED, STATE_PRINTING
 from .coordinator import SnapmakerDataUpdateCoordinator
+from .print_snapshot import PrintSnapshotImage
 from .sensor import SnapmakerBaseEntity
 
 _LOGGER = logging.getLogger(__name__)
@@ -25,7 +27,9 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     coordinator: SnapmakerDataUpdateCoordinator = hass.data[DOMAIN][entry.entry_id]
-    async_add_entities([SnapmakerPrintPreview(hass, coordinator)])
+    async_add_entities(
+        [SnapmakerPrintPreview(hass, coordinator), PrintSnapshotImage(hass, coordinator)]
+    )
 
 
 class SnapmakerPrintPreview(SnapmakerBaseEntity, ImageEntity):
@@ -46,6 +50,7 @@ class SnapmakerPrintPreview(SnapmakerBaseEntity, ImageEntity):
         self._attr_unique_id = f"{unique_id_prefix(coordinator.entry)}print_preview"
         self._filename: str | None = None
         self._image: bytes | None = None
+        self._print_state: str | None = None
         self._track_filename()
 
     @property
@@ -58,10 +63,21 @@ class SnapmakerPrintPreview(SnapmakerBaseEntity, ImageEntity):
         super()._handle_coordinator_update()
 
     def _track_filename(self) -> None:
-        """Drop the cached image when a different file is loaded."""
+        """Drop the cached image when a different file is loaded.
+
+        Also when a new print of the same file starts: it may have been
+        sliced again and uploaded under the same name. Not on resume.
+        """
         data = self.coordinator.data
         filename = (data.print_stats.filename if data else "") or None
-        if filename == self._filename and self._attr_image_last_updated:
+        state = data.print_stats.state if data else None
+        previous_state, self._print_state = self._print_state, state
+        new_print = (
+            state == STATE_PRINTING
+            and previous_state is not None
+            and previous_state not in (STATE_PRINTING, STATE_PAUSED)
+        )
+        if filename == self._filename and self._attr_image_last_updated and not new_print:
             return
         self._filename = filename
         self._image = None
